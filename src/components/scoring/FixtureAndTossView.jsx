@@ -26,6 +26,7 @@ import {
 } from "../../services/scoringLocalEngine";
 import { showSuccess, showError } from "../../utils/alert";
 
+// --- SUB-SECTION 00A: PRESET CONSTANTS ---
 const PRESET_OVERS = [4, 5, 6, 8, 10, 15, 20];
 const PRESET_BALLS_PER_OVER = [4, 5, 6, 8];
 const PRESET_PLAYERS_PER_SIDE = [8, 9, 10, 11];
@@ -54,7 +55,7 @@ function renderTeamLogoBadge(team, sizeClass = "w-11 h-11", textClass = "text-xs
 // === SECTION 01: TEAM LOGO BADGE HELPER (LOGO OR INITIALS FALLBACK) END ===
 
 // === SECTION 02: MATCH SERIAL NUMBER HELPER (Match 1, Match 2...) START ===
-// प्रत्येक सामन्याचा सिरीअल नंबर (1, 2, 3...) काढतो जेणेकरून UI व पुढे लागणाऱ्या लॉजिकमध्ये क्रम अचूक राहतो
+// प्रत्येक सामन्याचा सिरीअल नंबर (1, 2, 3...) काढतो जेणेकरून क्रम अचूक राहतो
 function getMatchSerialNumber(matchObj, allMatches = []) {
   if (!matchObj) return 1;
   const savedNum = Number(matchObj.matchNumber ?? matchObj.matchNo ?? 0);
@@ -75,25 +76,24 @@ export default function FixtureAndTossView({
   onStartScoring
 }) {
   // === SECTION 03: COMPONENT STATE (VIEWS, FORM, TOSS & COIN) START ===
-  // सर्व सब-व्ह्यूज, फॉर्म फील्ड्स, टॉस निर्णय आणि नाणेफेक स्टेट येथे ठेवले आहेत
+  // --- SUB-SECTION 03A: TOURNAMENT, TEAMS & MATCHES DATA ---
   const [tournaments, setTournaments] = useState([]);
   const [activeTournamentId, setActiveTournamentId] = useState(tournamentId);
   const [teams, setTeams] = useState([]);
   const [matches, setMatches] = useState([]);
 
-  // Sub-views: "list" | "form" | "toss" | "pick_team_a" | "pick_team_b"
+  // --- SUB-SECTION 03B: SUB-VIEW & MODAL STATES ---
+  // subView: "list" | "form" | "toss" | "pick_team_a" | "pick_team_b"
   const [subView, setSubView] = useState("list");
   const [editingMatchId, setEditingMatchId] = useState("");
   const [tossMatchId, setTossMatchId] = useState("");
   const [pendingDeleteMatchId, setPendingDeleteMatchId] = useState("");
 
-  // Step 1 inside New Match: "points_table" (Group Match) | "other" (Other Matches)
-  const [matchCategory, setMatchCategory] = useState("points_table");
+  // --- SUB-SECTION 03C: FIXTURE FORM & GROUP STATES ---
+  const [matchCategory, setMatchCategory] = useState("points_table"); // "points_table" | "other"
   const [groupName, setGroupName] = useState("");
   const [newGroupName, setNewGroupName] = useState("");
   const [teamToAddInGroup, setTeamToAddInGroup] = useState("");
-
-  // Step 2 & 3 inside New Match: Teams + Match Fields
   const [matchTitle, setMatchTitle] = useState("Match");
   const [teamAId, setTeamAId] = useState("");
   const [teamBId, setTeamBId] = useState("");
@@ -105,7 +105,7 @@ export default function FixtureAndTossView({
   const [playersPerSide, setPlayersPerSide] = useState(11);
   const [scorerName, setScorerName] = useState("");
 
-  // Digital Toss & Optional Coin Flip State
+  // --- SUB-SECTION 03D: DIGITAL TOSS & COIN FLIP STATES ---
   const [tossWonByTeamId, setTossWonByTeamId] = useState("");
   const [tossDecision, setTossDecision] = useState("bat"); // "bat" | "bowl"
   const [coinSide, setCoinSide] = useState(""); // "" | "HEAD" | "TAIL"
@@ -113,7 +113,7 @@ export default function FixtureAndTossView({
   // === SECTION 03: COMPONENT STATE (VIEWS, FORM, TOSS & COIN) END ===
 
   // === SECTION 04: DATA LOADING & DERIVED MEMOS START ===
-  // localStorage मधून स्पर्धा, संघ व सामने लोड करून फिल्टर केलेली यादी आणि मॅप्स तयार करते
+  // --- SUB-SECTION 04A: LOCAL ENGINE SYNC ---
   const reloadAll = () => {
     const trnList = getTournaments();
     const tmList = getTeams();
@@ -132,6 +132,7 @@ export default function FixtureAndTossView({
     reloadAll();
   }, [tournamentId]);
 
+  // --- SUB-SECTION 04B: DERIVED COLLECTIONS & MAPS ---
   const activeTournament = useMemo(
     () => tournaments.find((t) => t.id === activeTournamentId) || null,
     [tournaments, activeTournamentId]
@@ -176,7 +177,7 @@ export default function FixtureAndTossView({
   // === SECTION 04: DATA LOADING & DERIVED MEMOS END ===
 
   // === SECTION 05: GROUP SETUP, EDIT & TEAM SLOT HANDLERS START ===
-  // नवीन ग्रुप तयार करणे, ग्रुपमध्ये संघ जोडणे, शेड्यूल मॅच एडिट करणे व समान संघ टाळणे
+  // --- SUB-SECTION 05A: GROUP CREATION & TEAM ASSIGNMENT ---
   const handleCreateGroup = () => {
     if (!activeTournament || !newGroupName.trim()) {
       showError("ग्रुप नाव आवश्यक", "कृपया नवीन ग्रुप नाव लिहा (उदा. Group C).");
@@ -203,6 +204,7 @@ export default function FixtureAndTossView({
     showSuccess("संघ जोडला", `${groupName} मध्ये संघ जोडला.`);
   };
 
+  // --- SUB-SECTION 05B: FORM RESET, NEW & EDIT HANDLERS ---
   const resetFixtureForm = () => {
     setEditingMatchId("");
     const defaultCat =
@@ -254,6 +256,7 @@ export default function FixtureAndTossView({
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  // --- SUB-SECTION 05C: TEAM SLOT SELECTION (PREVENT DUPLICATE TEAM) ---
   const handleSelectTeamSlot = (slot, clickedTeamId) => {
     if (slot === "A") {
       if (clickedTeamId === teamBId) {
@@ -277,7 +280,7 @@ export default function FixtureAndTossView({
   // === SECTION 05: GROUP SETUP, EDIT & TEAM SLOT HANDLERS END ===
 
   // === SECTION 06: COIN FLIP, PERSIST, TOSS & DELETE HANDLERS START ===
-  // नाणेफेक, सामना सेव्ह करणे (Match 1, Match 2 नंबरसह), टॉस लागू करणे व सामना डिलिट करणे
+  // --- SUB-SECTION 06A: TOSS & COIN FLIP ---
   const openTossSubView = (matchObj) => {
     setTossMatchId(matchObj.id);
     setTossWonByTeamId(matchObj.toss?.wonByTeamId || matchObj.teamAId || "");
@@ -298,6 +301,7 @@ export default function FixtureAndTossView({
     }, 320);
   };
 
+  // --- SUB-SECTION 06B: SAVE FIXTURE & APPLY TOSS ---
   const buildAndPersistMatch = (nextStatus = "scheduled") => {
     if (!teamAId || !teamBId || teamAId === teamBId) {
       showError(
@@ -383,10 +387,11 @@ export default function FixtureAndTossView({
     );
 
     if (liveMatch && onStartScoring) {
-      onStartScoring(liveMatch.id);
+      onStartScoring(liveMatch.id, "scoring");
     }
   };
 
+  // --- SUB-SECTION 06C: DELETE MATCH ---
   const handleRequestDeleteMatch = (matchId) => {
     setPendingDeleteMatchId(matchId);
   };
@@ -400,7 +405,6 @@ export default function FixtureAndTossView({
   // === SECTION 06: COIN FLIP, PERSIST, TOSS & DELETE HANDLERS END ===
 
   // === SECTION 07: SUB-VIEW TEAM 1 / TEAM 2 PICKER START ===
-  // सामन्यासाठी Team 1 किंवा Team 2 निवडण्याची यादी
   if (subView === "pick_team_a" || subView === "pick_team_b") {
     const isSlotA = subView === "pick_team_a";
     const forbiddenId = isSlotA ? teamBId : teamAId;
@@ -478,7 +482,6 @@ export default function FixtureAndTossView({
   // === SECTION 07: SUB-VIEW TEAM 1 / TEAM 2 PICKER END ===
 
   // === SECTION 08: SUB-VIEW DIGITAL TOSS & COIN FLIP START ===
-  // दोन्ही संघांचे लोगो, पर्यायी नाणेफेक, Toss विजेता आणि Bat/Bowl निवडून स्कोअरिंग सुरू करणे
   if (subView === "toss" && tossMatch) {
     const tA = teamMap[tossMatch.teamAId];
     const tB = teamMap[tossMatch.teamBId];
@@ -508,6 +511,7 @@ export default function FixtureAndTossView({
           onSubmit={handleStartScoringFromToss}
           className="bg-slate-900 rounded-2xl p-4 sm:p-5 border border-slate-800 space-y-4"
         >
+          {/* --- SUB-SECTION 08A: TEAMS VS BANNER --- */}
           <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-slate-800 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex flex-col items-center gap-1.5 flex-1 min-w-0">
@@ -538,6 +542,7 @@ export default function FixtureAndTossView({
             </div>
           </div>
 
+          {/* --- SUB-SECTION 08B: OPTIONAL DIGITAL COIN FLIP --- */}
           <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div
@@ -569,6 +574,7 @@ export default function FixtureAndTossView({
             </button>
           </div>
 
+          {/* --- SUB-SECTION 08C: TOSS WINNER & BAT/BOWL CHOICE --- */}
           <div className="space-y-2">
             <label className="block text-xs font-black text-slate-200">
               १. Toss कोणी जिंकला? *
@@ -641,7 +647,6 @@ export default function FixtureAndTossView({
   // === SECTION 08: SUB-VIEW DIGITAL TOSS & COIN FLIP END ===
 
   // === SECTION 09: SUB-VIEW NEW / EDIT SCHEDULED MATCH FORM START ===
-  // नवीन सामना तयार करणे किंवा शेड्यूल सामना एडिट करणे (ग्रुप, संघ, ठिकाण, वेळ, ओव्हर्स व खेळाडू)
   if (subView === "form") {
     const teamA = teamMap[teamAId] || null;
     const teamB = teamMap[teamBId] || null;
@@ -685,6 +690,7 @@ export default function FixtureAndTossView({
         </div>
 
         <form className="bg-slate-900 rounded-2xl p-4 sm:p-5 border border-slate-800 space-y-4">
+          {/* --- SUB-SECTION 09A: MATCH META SUMMARY --- */}
           <div className="bg-slate-950 px-3.5 py-2.5 rounded-xl border border-slate-800 flex items-center justify-between gap-2 text-xs">
             <span className="font-bold text-slate-200 truncate">
               Match {previewMatchNo} •{" "}
@@ -696,6 +702,7 @@ export default function FixtureAndTossView({
             </span>
           </div>
 
+          {/* --- SUB-SECTION 09B: CATEGORY, GROUP & MATCH TITLE --- */}
           <div className="space-y-2.5 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
             <div className="text-xs font-black text-amber-300">
               १. सामना प्रकार निवडा
@@ -843,6 +850,7 @@ export default function FixtureAndTossView({
             )}
           </div>
 
+          {/* --- SUB-SECTION 09C: TEAM SLOTS, VENUE, DATE, TIME, OVERS & ACTIONS --- */}
           {readyForTeamAndMatchDetails && (
             <>
               <div className="grid grid-cols-2 gap-3 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
@@ -1055,7 +1063,6 @@ export default function FixtureAndTossView({
   // === SECTION 09: SUB-VIEW NEW / EDIT SCHEDULED MATCH FORM END ===
 
   // === SECTION 10: MAIN FIXTURE LIST HEADER & TOURNAMENT SWITCHER START ===
-  // वरचा हेडिंग बार, New Match बटण आणि स्पर्धा निवडण्याचा ड्रॉपडाऊन
   return (
     <div className="space-y-3.5 text-white">
       <div className="bg-slate-900 p-3 sm:p-4 rounded-2xl border border-slate-800 space-y-2.5">
@@ -1105,8 +1112,8 @@ export default function FixtureAndTossView({
       </div>
       {/* === SECTION 10: MAIN FIXTURE LIST HEADER & TOURNAMENT SWITCHER END === */}
 
-      {/* === SECTION 11: MATCH CARDS LIST (Match 1, Match 2 BADGE & ACTIONS) START === */}
-      {/* प्रत्येक सामन्याचा Match 1, Match 2 क्रमांक, ग्रुप/टायटल, संघ, स्कोअर आणि अॅक्शन बटणे */}
+      {/* === SECTION 11: MATCH CARDS LIST (DIRECT SCORING / SCORECARD CLICK) START === */}
+      {/* मॅच कार्डवर क्लिक केल्यावर Teams ऐवजी थेट Scoring किंवा Scorecard उघडते */}
       <div className="space-y-2.5">
         {tournamentMatches.length > 0 ? (
           tournamentMatches.map((m) => {
@@ -1121,11 +1128,24 @@ export default function FixtureAndTossView({
             const isConfirmingDelete = pendingDeleteMatchId === m.id;
             const dateTimeLabel = [m.date, m.time].filter(Boolean).join(" • ");
 
+            // --- SUB-SECTION 11A: CARD CLICK REDIRECTION (NO TEAMS VIEW) ---
+            const handleOpenMatchCard = () => {
+              if (isFinished) {
+                onStartScoring && onStartScoring(m.id, "scorecard");
+              } else if (isLive) {
+                onStartScoring && onStartScoring(m.id, "scoring");
+              } else {
+                openTossSubView(m);
+              }
+            };
+
             return (
               <div
                 key={m.id}
-                className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 space-y-2.5"
+                onClick={handleOpenMatchCard}
+                className="bg-slate-900 hover:border-amber-400/60 rounded-2xl p-3.5 border border-slate-800 space-y-2.5 cursor-pointer transition"
               >
+                {/* --- SUB-SECTION 11B: CARD HEADER & STATUS SCORE --- */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -1172,17 +1192,12 @@ export default function FixtureAndTossView({
                   </div>
                 </div>
 
+                {/* --- SUB-SECTION 11C: TEAMS ROWS --- */}
                 <div className="space-y-1.5 pt-0.5">
                   {[tA, tB].map((tm, idx) => (
                     <div
                       key={tm?.id || `slot_${idx}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (tm?.id && onOpenTeamOverview) {
-                          onOpenTeamOverview(tm.id, activeTournamentId);
-                        }
-                      }}
-                      className="flex items-center gap-2.5 min-w-0 cursor-pointer hover:text-amber-300"
+                      className="flex items-center gap-2.5 min-w-0"
                     >
                       {renderTeamLogoBadge(tm, "w-7 h-7", "text-[10px]")}
                       <span className="text-sm font-black text-white truncate">
@@ -1192,8 +1207,12 @@ export default function FixtureAndTossView({
                   ))}
                 </div>
 
+                {/* --- SUB-SECTION 11D: DELETE CONFIRMATION BAR --- */}
                 {isConfirmingDelete && (
-                  <div className="bg-rose-950/80 border border-rose-500/50 rounded-xl p-2.5 flex items-center justify-between gap-2 text-xs">
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="bg-rose-950/80 border border-rose-500/50 rounded-xl p-2.5 flex items-center justify-between gap-2 text-xs cursor-default"
+                  >
                     <span className="font-black text-rose-200">
                       हा सामना कायमचा Delete करायचा का? डेटा जाईल!
                     </span>
@@ -1216,7 +1235,11 @@ export default function FixtureAndTossView({
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                {/* --- SUB-SECTION 11E: CARD FOOTER ACTION BUTTONS --- */}
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 cursor-default"
+                >
                   <span className="text-[10px] font-bold text-slate-400 truncate">
                     Match {matchNo} • {activeTournament?.club || "JBSC"} •{" "}
                     {m.format === MATCH_FORMATS.TEST ? "Test" : `${m.overs} Ov`}{" "}
@@ -1239,7 +1262,9 @@ export default function FixtureAndTossView({
                     {isFinished ? (
                       <button
                         type="button"
-                        onClick={() => onStartScoring && onStartScoring(m.id)}
+                        onClick={() =>
+                          onStartScoring && onStartScoring(m.id, "scorecard")
+                        }
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1248,7 +1273,9 @@ export default function FixtureAndTossView({
                     ) : isLive ? (
                       <button
                         type="button"
-                        onClick={() => onStartScoring && onStartScoring(m.id)}
+                        onClick={() =>
+                          onStartScoring && onStartScoring(m.id, "scoring")
+                        }
                         className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1280,14 +1307,13 @@ export default function FixtureAndTossView({
           })
         ) : (
           // === SECTION 12: EMPTY FIXTURES STATE START ===
-          // स्पर्धेत अद्याप कोणताही सामना नसल्यास दिसणारा रिक्त संदेश बॉक्स
           <div className="bg-slate-900 rounded-2xl p-8 border border-slate-800 text-center text-xs text-slate-400">
             या स्पर्धेसाठी अद्याप कोणताही सामना तयार केलेला नाही. &ldquo;New Match&rdquo; वर क्लिक करा.
           </div>
           // === SECTION 12: EMPTY FIXTURES STATE END ===
         )}
       </div>
-      {/* === SECTION 11: MATCH CARDS LIST (Match 1, Match 2 BADGE & ACTIONS) END === */}
+      {/* === SECTION 11: MATCH CARDS LIST (DIRECT SCORING / SCORECARD CLICK) END === */}
     </div>
   );
 }

@@ -7,9 +7,14 @@ const WS_DEFAULT_URL =
     import.meta.env.VITE_LIVE_WS_URL) ||
   "";
 
-// === SECTION 01: LIGHTWEIGHT LIVE PAYLOAD BUILDER (NO FULL BALLS / NO FIREBASE READS) START ===
-// localStorage मधील मॅचमधून पब्लिक स्क्रीन आणि YouTube Score Line साठी लहान पेलोड तयार करते
-export function buildCompactLivePayload(matchObj, teamMap = {}, playerMap = {}) {
+// === SECTION 01: RICH + COMPACT LIVE PAYLOAD BUILDER (FROM LOCALSTORAGE / WS, ZERO FIREBASE READS) START ===
+export function buildCompactLivePayload(
+  matchObj,
+  teamMap = {},
+  playerMap = {},
+  teamsList = [],
+  playersList = []
+) {
   console.log("[LIVE_WS_LOG][buildCompactLivePayload] start", {
     hasMatch: Boolean(matchObj),
     matchId: matchObj?.id || null,
@@ -65,8 +70,15 @@ export function buildCompactLivePayload(matchObj, teamMap = {}, playerMap = {}) 
         isDeclare: Boolean(bl.isDeclare)
       }));
 
-    const isSecondInn = activeIdx >= 1 && Boolean(firstInn) && !currentInn.isSuperOver;
+    const isSecondInn =
+      activeIdx >= 1 && Boolean(firstInn) && !currentInn.isSuperOver;
     const target = isSecondInn ? Number(firstInn?.runs || 0) + 1 : null;
+
+    // Admin Scorecard आणि Ball-by-Ball साठी पूर्ण मॅच, इनिंग्स व खेळाडू/संघ नकाशे
+    const fullMatchSnapshot = {
+      ...matchObj,
+      innings: inningsList
+    };
 
     const payload = {
       type: "LIVE_SCORE_UPDATE",
@@ -125,17 +137,30 @@ export function buildCompactLivePayload(matchObj, teamMap = {}, playerMap = {}) 
       recentBalls,
       resultText: matchObj.resultText || "",
       winnerTeamId: matchObj.winnerTeamId || "",
+      // Admin सारखा Scorecard आणि Balls दाखवण्यासाठी अतिरिक्त फील्ड्स:
+      fullMatch: fullMatchSnapshot,
+      teamMap:
+        Object.keys(teamMap || {}).length > 0
+          ? teamMap
+          : Object.fromEntries((teamsList || []).map((t) => [t.id, t])),
+      playerMap:
+        Object.keys(playerMap || {}).length > 0
+          ? playerMap
+          : Object.fromEntries((playersList || []).map((p) => [p.id, p])),
       updatedAt: new Date().toISOString()
     };
 
-    console.log("[LIVE_WS_LOG][buildCompactLivePayload] built", payload);
+    console.log("[LIVE_WS_LOG][buildCompactLivePayload] built with fullMatch", {
+      matchId: payload.matchId,
+      inningsCount: inningsList.length
+    });
     return payload;
   } catch (err) {
     console.error("[LIVE_WS_LOG][buildCompactLivePayload] ERROR:", err);
     return null;
   }
 }
-// === SECTION 01: LIGHTWEIGHT LIVE PAYLOAD BUILDER (NO FULL BALLS / NO FIREBASE READS) END ===
+// === SECTION 01: RICH + COMPACT LIVE PAYLOAD BUILDER (FROM LOCALSTORAGE / WS, ZERO FIREBASE READS) END ===
 
 // === SECTION 02: WEBSOCKET CLIENT MANAGER (AUTO-RECONNECT + LOCALSTORAGE SOURCE) START ===
 // localStorage मधून तयार झालेला पेलोड WebSocket सर्व्हरवर पाठवतो; सर्व्हर नसल्यास शांतपणे fallback होतो

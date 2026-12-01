@@ -1,11 +1,18 @@
 // src/components/scoring/MatchCentreTabsView.jsx
 import React, { useState, useEffect, useMemo } from "react";
+import { Info, X, ImageDown, Share2, FileText } from "lucide-react";
 import {
   calculateSingleBallImpact,
   formatOversFromBalls
 } from "../../services/matchRulesHelper";
+import {
+  computeMatchStatsAndMvpCandidates,
+  MVP_RULES_META
+} from "../../services/tournamentAwardsAndSync";
+import { exportFullMatchReportPdf } from "../../services/matchExportService";
 
-// === SECTION 01: WICKET DISMISSAL TEXT FORMATTER START ===
+// === SECTION 01: WICKET DISMISSAL & PLAYER PHOTO HELPERS START ===
+// --- SUB-SECTION 01A: WICKET DISMISSAL TEXT FORMATTER ---
 function formatWicketDismissal(wicketType, fielderId, bowlerId, isMagicBall, playerMap) {
   const bowlerName = playerMap?.[bowlerId]?.name || "Bowler";
   const fielderName = fielderId ? playerMap?.[fielderId]?.name || "" : "";
@@ -26,10 +33,8 @@ function formatWicketDismissal(wicketType, fielderId, bowlerId, isMagicBall, pla
   }
   return `${wType.toLowerCase()} b ${bowlerName}`;
 }
-// === SECTION 01: WICKET DISMISSAL TEXT FORMATTER END ===
 
-
-// === SECTION 01B: PLAYER PHOTO HELPER (SAFE URL + INITIALS FALLBACK) START ===
+// --- SUB-SECTION 01B: PLAYER PHOTO HELPER (SAFE URL + INITIALS FALLBACK) ---
 function getPlayerPhotoSrc(player) {
   if (!player) return "";
   return (
@@ -37,12 +42,12 @@ function getPlayerPhotoSrc(player) {
     player.avatarUrl ||
     player.imageUrl ||
     player.photo ||
-  player.avatar ||
-  player.image ||
-  player.profileUrl ||
-  player.profilePhoto ||
-  player.profileImage ||
-  player.imgUrl ||
+    player.avatar ||
+    player.image ||
+    player.profileUrl ||
+    player.profilePhoto ||
+    player.profileImage ||
+    player.imgUrl ||
     ""
   );
 }
@@ -50,12 +55,13 @@ function getPlayerPhotoSrc(player) {
 function PlayerMiniAvatar({ player, sizeClass = "w-7 h-7" }) {
   const [imgFailed, setImgFailed] = useState(false);
   const src = getPlayerPhotoSrc(player);
-  const initials = String(player?.name || "P")
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((w) => w[0]?.toUpperCase() || "")
-    .join("") || "P";
+  const initials =
+    String(player?.name || "P")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() || "")
+      .join("") || "P";
 
   if (src && !imgFailed) {
     return (
@@ -76,8 +82,7 @@ function PlayerMiniAvatar({ player, sizeClass = "w-7 h-7" }) {
     </span>
   );
 }
-// === SECTION 01B: PLAYER PHOTO HELPER (SAFE URL + INITIALS FALLBACK) END ===
-
+// === SECTION 01: WICKET DISMISSAL & PLAYER PHOTO HELPERS END ===
 
 // === SECTION 02: INNINGS BALLS & EXTRAS BREAKDOWN BUILDER START ===
 function analyzeInningsBalls(innObj, innIdx, matchObj, bpoVal, playerMap, teamMap) {
@@ -156,7 +161,10 @@ function analyzeInningsBalls(innObj, innIdx, matchObj, bpoVal, playerMap, teamMa
     }
   });
 
-  const totalExtras = Math.max(0, wdRuns + nbRuns + byeRuns + lbRuns + Number(innObj.bonusRuns || 0));
+  const totalExtras = Math.max(
+    0,
+    wdRuns + nbRuns + byeRuns + lbRuns + Number(innObj.bonusRuns || 0)
+  );
 
   return {
     feedRows: rows,
@@ -171,6 +179,191 @@ function analyzeInningsBalls(innObj, innIdx, matchObj, bpoVal, playerMap, teamMa
 }
 // === SECTION 02: INNINGS BALLS & EXTRAS BREAKDOWN BUILDER END ===
 
+// === SECTION 02B: SUMMARY IMAGE DOWNLOAD & SHARE HELPER START ===
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+async function generateAndExportSummaryImage(
+  match,
+  teamMap,
+  playerMap,
+  motmName,
+  winnerHeadline,
+  shareMode = false
+) {
+  const bpo = Math.max(1, Number(match?.ballsPerOver || 6));
+  const inningsList = Array.isArray(match?.innings) ? match.innings.slice(0, 2) : [];
+  const tAName = teamMap?.[match?.teamAId]?.name || "Team A";
+  const tBName = teamMap?.[match?.teamBId]?.name || "Team B";
+
+  const width = 1080;
+  const height = 1320;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#020617";
+  ctx.fillRect(0, 0, width, height);
+
+  drawRoundedRect(ctx, 40, 40, width - 80, height - 80, 36);
+  ctx.fillStyle = "#0f172a";
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#334155";
+  ctx.stroke();
+
+  drawRoundedRect(ctx, 70, 70, width - 140, 145, 24);
+  ctx.fillStyle = "#1e293b";
+  ctx.fill();
+
+  ctx.fillStyle = "#fbbf24";
+  ctx.font = "900 30px sans-serif";
+  ctx.fillText(
+    `${match?.tournamentName || "CRICKET MATCH"} • MATCH #${match?.matchNumber || 1}`,
+    105,
+    125
+  );
+
+  ctx.fillStyle = "#e2e8f0";
+  ctx.font = "700 24px sans-serif";
+  ctx.fillText(`${tAName}  VS  ${tBName}`, 105, 178);
+
+  let yPos = 245;
+  inningsList.forEach((innItem, idx) => {
+    const bTeamName =
+      teamMap?.[innItem.battingTeamId]?.name || `Innings ${idx + 1}`;
+    const scoreStr = `${innItem.runs}/${innItem.wickets} (${formatOversFromBalls(
+      innItem.legalBalls,
+      bpo
+    )} Ov)`;
+
+    drawRoundedRect(ctx, 70, yPos, width - 140, 340, 24);
+    ctx.fillStyle = "#020617";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#1e293b";
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 28px sans-serif";
+    ctx.fillText(bTeamName, 105, yPos + 52);
+
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = "900 28px sans-serif";
+    const sw = ctx.measureText(scoreStr).width;
+    ctx.fillText(scoreStr, width - 105 - sw, yPos + 52);
+
+    const statsEntries = Object.entries(innItem.playerStats || {});
+    const topBat = statsEntries
+      .filter(([, st]) => Number(st.balls || 0) > 0 || Number(st.runs || 0) > 0)
+      .sort((a, b) => Number(b[1].runs || 0) - Number(a[1].runs || 0))
+      .slice(0, 3);
+
+    const topBowl = statsEntries
+      .filter(([, st]) => Number(st.ballsBowled || 0) > 0)
+      .sort(
+        (a, b) =>
+          Number(b[1].wickets || 0) - Number(a[1].wickets || 0) ||
+          Number(a[1].runsConceded || 0) - Number(b[1].runsConceded || 0)
+      )
+      .slice(0, 3);
+
+    topBat.forEach(([pid, st], bIdx) => {
+      const pName = playerMap?.[pid]?.name || pid;
+      const lineY = yPos + 115 + bIdx * 66;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "700 23px sans-serif";
+      ctx.fillText(`${pName}${!st.out ? "*" : ""}`, 105, lineY);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "700 21px monospace";
+      ctx.fillText(`${st.runs} (${st.balls})`, 105, lineY + 27);
+    });
+
+    topBowl.forEach(([pid, st], wIdx) => {
+      const pName = playerMap?.[pid]?.name || pid;
+      const lineY = yPos + 115 + wIdx * 66;
+      const bStat = `${st.wickets}/${st.runsConceded} (${formatOversFromBalls(
+        st.ballsBowled,
+        bpo
+      )})`;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "700 23px sans-serif";
+      const nw = ctx.measureText(pName).width;
+      ctx.fillText(pName, width - 105 - nw, lineY);
+
+      ctx.fillStyle = "#34d399";
+      ctx.font = "700 21px monospace";
+      const bw = ctx.measureText(bStat).width;
+      ctx.fillText(bStat, width - 105 - bw, lineY + 27);
+    });
+
+    yPos += 365;
+  });
+
+  drawRoundedRect(ctx, 70, yPos, width - 140, 110, 22);
+  ctx.fillStyle = "#064e3b";
+  ctx.fill();
+  ctx.fillStyle = "#6ee7b7";
+  ctx.font = "900 21px sans-serif";
+  ctx.fillText("WINNER", 105, yPos + 42);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "900 29px sans-serif";
+  ctx.fillText(winnerHeadline || "Match Completed", 105, yPos + 84);
+
+  yPos += 130;
+
+  drawRoundedRect(ctx, 70, yPos, width - 140, 110, 22);
+  ctx.fillStyle = "#3b0764";
+  ctx.fill();
+  ctx.fillStyle = "#d8b4fe";
+  ctx.font = "900 21px sans-serif";
+  ctx.fillText("MAN OF THE MATCH", 105, yPos + 42);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "900 29px sans-serif";
+  ctx.fillText(motmName || "Not Selected", 105, yPos + 84);
+
+  const fileName = `${(match?.tournamentName || "Match").replace(
+    /\s+/g,
+    "_"
+  )}_Match_${match?.matchNumber || 1}_Summary.png`;
+
+  if (shareMode && navigator.share && navigator.canShare) {
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, "image/png")
+    );
+    if (blob) {
+      const file = new File([blob], fileName, { type: "image/png" });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: `${tAName} vs ${tBName} Summary`,
+          files: [file]
+        });
+        return;
+      }
+    }
+  }
+
+  const link = document.createElement("a");
+  link.href = canvas.toDataURL("image/png");
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+// === SECTION 02B: SUMMARY IMAGE DOWNLOAD & SHARE HELPER END ===
+
 export default function MatchCentreTabsView({
   tab,
   match,
@@ -178,7 +371,8 @@ export default function MatchCentreTabsView({
   teamMap = {},
   playerMap = {},
   ballsFeedItems = [],
-  bpo = 6
+  bpo = 6,
+  onOpenMotmPopup = null
 }) {
   // === SECTION 03: STATE & INNINGS SELECTION START ===
   const safeBpo = Math.max(1, Number(bpo || match?.ballsPerOver || 6));
@@ -189,6 +383,8 @@ export default function MatchCentreTabsView({
       : Math.max(0, inningsList.length - 1);
 
   const [selectedInnIdx, setSelectedInnIdx] = useState(activeMatchInnIdx);
+  const [showMvpRulesModal, setShowMvpRulesModal] = useState(false);
+  const [statsSubTab, setStatsSubTab] = useState("bat"); // "bat" | "bowl" | "mvp"
 
   useEffect(() => {
     setSelectedInnIdx(activeMatchInnIdx);
@@ -348,19 +544,10 @@ export default function MatchCentreTabsView({
   };
   // === SECTION 05: TWO-INNINGS SWITCHER TABS BAR END ===
 
-// === SECTION 06: SUMMARY TAB (REFERENCE STYLE SHORT MATCH SUMMARY) START ===
+  // === SECTION 06: SUMMARY TAB (2 INNINGS + WINNER & MOTM + IMAGE & PDF BELOW) START ===
   if (tab === "summary") {
-    const teamAObj = teamMap?.[match.teamAId];
-    const teamBObj = teamMap?.[match.teamBId];
     const winnerTeam = match.winnerTeamId ? teamMap?.[match.winnerTeamId] : null;
-    const roundLabel =
-      match.roundName || match.stageName || match.round || match.stage || "";
-    const matchNoLabel = match.matchNumber ? `Match #${match.matchNumber}` : "";
-    const dateTimeLabel = [match.matchDate || match.date, match.matchTime || match.time]
-      .filter(Boolean)
-      .join(" • ");
-
-    const headlineResult = (() => {
+    const winnerHeadline = (() => {
       if (match.resultText) return match.resultText;
       if (match.isTied) return "Match Tied";
       if (match.status === "completed" && winnerTeam && inningsList.length >= 2) {
@@ -369,77 +556,57 @@ export default function MatchCentreTabsView({
         const r1 = Number(inn1?.runs || 0);
         const r2 = Number(inn2?.runs || 0);
         if (winnerTeam.id === inn1?.battingTeamId && r1 > r2) {
-          return `${winnerTeam.name} won by ${r1 - r2} run${r1 - r2 === 1 ? "" : "s"}`;
+          return `${winnerTeam.name} won by ${r1 - r2} run${
+            r1 - r2 === 1 ? "" : "s"
+          }`;
         }
         if (winnerTeam.id === inn2?.battingTeamId && r2 > r1) {
           const maxWkts = Math.max(1, Number(match.playersPerSide || 11) - 1);
           const wktsLeft = Math.max(1, maxWkts - Number(inn2?.wickets || 0));
-          return `${winnerTeam.name} won by ${wktsLeft} wicket${wktsLeft === 1 ? "" : "s"}`;
+          return `${winnerTeam.name} won by ${wktsLeft} wicket${
+            wktsLeft === 1 ? "" : "s"
+          }`;
         }
       }
       if (winnerTeam) return `${winnerTeam.name} Won`;
-      return match.status === "completed" ? "Match Completed" : "Match In Progress";
+      return match.status === "completed"
+        ? "Match Completed"
+        : "Match In Progress";
     })();
+
+    const persistedFallbackMotm = (() => {
+      if (typeof window === "undefined" || !match?.id) return null;
+      try {
+        const raw = window.localStorage.getItem(`jbsc_motm_${match.id}`);
+        return raw ? JSON.parse(raw) : null;
+      } catch {
+        return null;
+      }
+    })();
+
+    const motmObj =
+      match?.manOfTheMatch ||
+      match?.motm ||
+      match?.playerOfTheMatch ||
+      persistedFallbackMotm ||
+      null;
+
+    const motmDisplayName =
+      motmObj?.name ||
+      motmObj?.playerName ||
+      (motmObj?.playerId ? playerMap?.[motmObj.playerId]?.name : "") ||
+      "";
+
+    const motmPlayerRaw = motmObj?.playerId
+      ? playerMap?.[motmObj.playerId] || { name: motmDisplayName }
+      : motmDisplayName
+      ? { name: motmDisplayName }
+      : null;
 
     return (
       <div className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 space-y-3 text-xs">
-        {/* Match Header Card with Both Team Logos, Round, Match No, Date & Result */}
-        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
-          <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
-            <span className="font-bold text-amber-300 truncate">
-              {[match.tournamentName, matchNoLabel, roundLabel]
-                .filter(Boolean)
-                .join(" • ") || "Match Summary"}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30 font-black shrink-0">
-              {match.overs} Ov
-            </span>
-          </div>
-
-          {dateTimeLabel && (
-            <div className="text-[10px] text-slate-400">{dateTimeLabel}</div>
-          )}
-
-          {/* Teams VS with Logos */}
-          <div className="flex items-center justify-between gap-2 bg-slate-900/90 px-2.5 py-2 rounded-xl border border-slate-800">
-            <div className="flex items-center gap-2 min-w-0">
-              {teamAObj?.logoUrl && (
-                <img
-                  src={teamAObj.logoUrl}
-                  alt={teamAObj.name}
-                  className="w-7 h-7 rounded-full object-contain bg-black border border-slate-700 p-0.5 shrink-0"
-                />
-              )}
-              <span className="font-black text-white text-xs truncate">
-                {teamAObj?.name || "Team A"}
-              </span>
-            </div>
-
-            <span className="text-[10px] font-black text-amber-400 px-1.5 shrink-0">
-              VS
-            </span>
-
-            <div className="flex items-center justify-end gap-2 min-w-0">
-              <span className="font-black text-white text-xs truncate">
-                {teamBObj?.name || "Team B"}
-              </span>
-              {teamBObj?.logoUrl && (
-                <img
-                  src={teamBObj.logoUrl}
-                  alt={teamBObj.name}
-                  className="w-7 h-7 rounded-full object-contain bg-black border border-slate-700 p-0.5 shrink-0"
-                />
-              )}
-            </div>
-          </div>
-
-          <div className="text-[11px] font-black text-emerald-300">
-            {headlineResult}
-          </div>
-        </div>
-
-        {/* Innings-wise Top Batters & Bowlers */}
-        {inningsList.map((innItem, i) => {
+        {/* --- SUB-SECTION 06A: 2 INNINGS SUMMARY CARDS --- */}
+        {inningsList.slice(0, 2).map((innItem, i) => {
           const bTeam = teamMap?.[innItem.battingTeamId];
           const innStats = innItem.playerStats || {};
           const topBatters = Object.entries(innStats)
@@ -537,10 +704,119 @@ export default function MatchCentreTabsView({
             </div>
           );
         })}
+
+        {/* --- SUB-SECTION 06B: WINNER CARD, MOTM SELECTION BUTTON & IMAGE / PDF ACTIONS BELOW --- */}
+        <div className="space-y-2.5 pt-1">
+          <div className="bg-slate-950/90 border border-amber-400/35 rounded-2xl p-3 flex items-center gap-3 min-w-0">
+            {winnerTeam?.logoUrl ? (
+              <img
+                src={winnerTeam.logoUrl}
+                alt={winnerTeam.name}
+                className="w-10 h-10 rounded-full object-contain bg-black border border-amber-400/50 p-0.5 shrink-0"
+              />
+            ) : (
+              <div className="w-10 h-10 rounded-full bg-amber-400/15 border border-amber-400/40 text-amber-300 font-black text-xs flex items-center justify-center shrink-0">
+                W
+              </div>
+            )}
+            <div className="min-w-0">
+              <div className="text-[10px] font-black uppercase text-amber-300">
+                Winner
+              </div>
+              <div className="text-xs font-black text-white truncate">
+                {winnerTeam?.name || "Pending"}
+              </div>
+              <div className="text-[11px] font-bold text-emerald-300 truncate">
+                {winnerHeadline}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              typeof onOpenMotmPopup === "function" && onOpenMotmPopup()
+            }
+            className="w-full bg-slate-950/90 hover:border-purple-400/60 border border-slate-800 rounded-2xl p-3 flex items-center justify-between gap-2.5 min-w-0 cursor-pointer transition text-left"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <PlayerMiniAvatar
+                player={motmPlayerRaw || { name: "MOTM" }}
+                sizeClass="w-10 h-10"
+              />
+              <div className="min-w-0">
+                <div className="text-[10px] font-black uppercase text-purple-300">
+                  Man of the Match
+                </div>
+                <div className="text-xs font-black text-white truncate">
+                  {motmDisplayName || "Popup मधून निवडा"}
+                </div>
+                {motmDisplayName && (
+                  <div className="text-[10px] font-bold text-amber-300 truncate">
+                    MVP {motmObj?.mvpPoints ?? 0} • {motmObj?.runs ?? 0}R /{" "}
+                    {motmObj?.wickets ?? 0}W
+                  </div>
+                )}
+              </div>
+            </div>
+            <span className="text-[10px] font-black text-amber-300 shrink-0">
+              {motmDisplayName ? "बदला" : "निवडा"}
+            </span>
+          </button>
+
+          {/* Download / Share Summary Image Buttons right below MOTM button */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                generateAndExportSummaryImage(
+                  match,
+                  teamMap,
+                  playerMap,
+                  motmDisplayName,
+                  winnerHeadline,
+                  false
+                )
+              }
+              className="w-full py-2.5 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition"
+            >
+              <ImageDown className="w-4 h-4 shrink-0" />
+              <span>Download Image</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                generateAndExportSummaryImage(
+                  match,
+                  teamMap,
+                  playerMap,
+                  motmDisplayName,
+                  winnerHeadline,
+                  true
+                )
+              }
+              className="w-full py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition"
+            >
+              <Share2 className="w-4 h-4 shrink-0" />
+              <span>Share Image</span>
+            </button>
+          </div>
+
+          {/* Full Match 4-Page PDF Button right below Image buttons */}
+          <button
+            type="button"
+            onClick={() => exportFullMatchReportPdf(match, teamMap, playerMap)}
+            className="w-full py-2.5 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition"
+          >
+            <FileText className="w-4 h-4 shrink-0" />
+            <span>Export Full PDF (4 Pages)</span>
+          </button>
+        </div>
       </div>
     );
   }
-  // === SECTION 06: SUMMARY TAB (REFERENCE STYLE SHORT MATCH SUMMARY) END ===
+  // === SECTION 06: SUMMARY TAB (2 INNINGS + WINNER & MOTM + IMAGE & PDF BELOW) END ===
 
   // === SECTION 07: SCORECARD TAB — BATTING, EXTRAS & TOTAL START ===
   if (tab === "scorecard") {
@@ -628,7 +904,6 @@ export default function MatchCentreTabsView({
           )}
         </div>
 
-        {/* Extras & Total */}
         <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800 space-y-1.5 text-[11px]">
           <div className="flex items-center justify-between gap-2 text-slate-300">
             <span>Extras</span>
@@ -935,7 +1210,336 @@ export default function MatchCentreTabsView({
   }
   // === SECTION 09: BALLS TAB — TWO INNINGS TABS + OVER SUMMARY + RED WICKET END ===
 
-  // === SECTION 10: STATS & INFO TAB START ===
+  // === SECTION 10: MATCH-WISE STATS (3 SUB-TABS: BAT | BOWL | MVP + (i) RULES) & INFO TAB START ===
+  if (tab === "stats") {
+    const { playerStatsList, mvpCandidates, stageType } =
+      computeMatchStatsAndMvpCandidates(match, playerMap);
+
+    const battingSorted = [...playerStatsList]
+      .filter(
+        (p) =>
+          Number(p.ballsFaced || 0) > 0 ||
+          Number(p.runs || 0) > 0 ||
+          Number(p.twos || 0) > 0 ||
+          Number(p.fours || 0) > 0 ||
+          Number(p.sixes || 0) > 0
+      )
+      .sort((a, b) => {
+        if (b.runs !== a.runs) return b.runs - a.runs;
+        if (b.sixes !== a.sixes) return b.sixes - a.sixes;
+        if (b.twos !== a.twos) return b.twos - a.twos;
+        return b.strikeRate - a.strikeRate;
+      });
+
+    const bowlingSorted = [...playerStatsList]
+      .filter(
+        (p) =>
+          Number(p.ballsBowled || 0) > 0 ||
+          Number(p.wickets || 0) > 0 ||
+          Number(p.dotBallsBowled || 0) > 0
+      )
+      .sort((a, b) => {
+        if (b.wickets !== a.wickets) return b.wickets - a.wickets;
+        if (b.dotBallsBowled !== a.dotBallsBowled)
+          return b.dotBallsBowled - a.dotBallsBowled;
+        return a.economy - b.economy;
+      });
+
+    return (
+      <div className="space-y-3 text-xs">
+        <div className="bg-slate-900 rounded-2xl p-3 border border-slate-800 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="font-black text-amber-300 uppercase">
+                Match Stats
+              </div>
+              <div className="text-[10px] text-slate-400">
+                {[match.tournamentName, match.matchTitle, stageType?.toUpperCase()]
+                  .filter(Boolean)
+                  .join(" • ")}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowMvpRulesModal(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-400/35 text-[11px] font-black cursor-pointer shrink-0"
+            >
+              <Info className="w-3.5 h-3.5" />
+              <span>MVP Rules</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+            {[
+              { id: "bat", label: "Bat" },
+              { id: "bowl", label: "Bowl" },
+              { id: "mvp", label: "MVP" }
+            ].map((stTab) => (
+              <button
+                key={stTab.id}
+                type="button"
+                onClick={() => setStatsSubTab(stTab.id)}
+                className={`py-1.5 rounded-lg text-xs font-black cursor-pointer ${
+                  statsSubTab === stTab.id
+                    ? "bg-amber-400 text-slate-950"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                {stTab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {statsSubTab === "bat" && (
+          <div className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 space-y-2">
+            <div className="font-black text-amber-300">
+              Batting (Highest Runs First)
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                    <th className="py-2 pr-2">#</th>
+                    <th className="py-2 px-2">Batsman</th>
+                    <th className="py-2 px-1.5 text-right">R(B)</th>
+                    <th className="py-2 px-1.5 text-right text-amber-300">2s</th>
+                    <th className="py-2 px-1.5 text-right">4s</th>
+                    <th className="py-2 px-1.5 text-right">6s</th>
+                    <th className="py-2 px-1.5 text-right">Dots</th>
+                    <th className="py-2 pl-1.5 text-right">SR</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {battingSorted.length > 0 ? (
+                    battingSorted.map((row, idx) => (
+                      <tr key={row.playerId}>
+                        <td className="py-2 pr-2 font-bold text-slate-400">
+                          {idx + 1}
+                        </td>
+                        <td className="py-2 px-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <PlayerMiniAvatar
+                              player={
+                                playerMap?.[row.playerId] || { name: row.name }
+                              }
+                              sizeClass="w-6 h-6"
+                            />
+                            <span className="font-black text-white truncate">
+                              {row.name}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2 px-1.5 text-right font-black text-amber-300">
+                          {row.runs}({row.ballsFaced})
+                        </td>
+                        <td className="py-2 px-1.5 text-right font-bold text-amber-200">
+                          {row.twos}
+                        </td>
+                        <td className="py-2 px-1.5 text-right text-slate-300">
+                          {row.fours}
+                        </td>
+                        <td className="py-2 px-1.5 text-right text-slate-300">
+                          {row.sixes}
+                        </td>
+                        <td className="py-2 px-1.5 text-right text-slate-300">
+                          {row.dotBallsFaced}
+                        </td>
+                        <td className="py-2 pl-1.5 text-right font-mono text-slate-200">
+                          {row.strikeRate}
+                        </td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan={8} className="py-4 text-center text-slate-400">
+                        फलंदाजीची आकडेवारी उपलब्ध नाही.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {statsSubTab === "bowl" && (
+          <div className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 space-y-2">
+            <div className="font-black text-emerald-300">
+              Bowling (Most Wickets First)
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                    <th className="py-2 pr-2">#</th>
+                    <th className="py-2 px-2">Bowler</th>
+                    <th className="py-2 px-1.5 text-right text-emerald-300">W</th>
+                    <th className="py-2 px-1.5 text-right text-amber-300">Dots</th>
+                    <th className="py-2 px-1.5 text-right">Runs</th>
+                    <th className="py-2 px-1.5 text-right">Ov</th>
+                    <th className="py-2 pl-1.5 text-right">Eco</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {bowlingSorted.length > 0 ? (
+                    bowlingSorted.map((row, idx) => (
+                      <tr key={row.playerId}>
+                        <td className="py-2 pr-2 font-bold text-slate-400">
+                          {idx + 1}
+                        </td>
+                        <td className="py-2 px-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <PlayerMiniAvatar
+                              player={
+                                playerMap?.[row.playerId] || { name: row.name }
+                              }
+                              sizeClass="w-6 h-6"
+                            />
+                            <span className="font-black text-white truncate">
+                              {row.name}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2 px-1.5 text-right font-black text-emerald-300">
+                          {row.wickets}
+                        </td>
+                        <td className="py-2 px-1.5 text-right font-bold text-amber-300">
+                          {row.dotBallsBowled}
+                        </td>
+                        <td className="py-2 px-1.5 text-right text-slate-300">
+                          {row.runsConceded}
+                        </td>
+                        <td className="py-2 px-1.5 text-right font-mono text-slate-300">
+                          {formatOversFromBalls(row.ballsBowled, safeBpo)}
+                        </td>
+                        <td className="py-2 pl-1.5 text-right font-mono text-slate-200">
+                          {row.economy}
+                        </td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan={7} className="py-4 text-center text-slate-400">
+                        गोलंदाजीची आकडेवारी उपलब्ध नाही.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {statsSubTab === "mvp" && (
+          <div className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-black text-purple-300">MVP Standings</span>
+              <button
+                type="button"
+                onClick={() => setShowMvpRulesModal(true)}
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-300 hover:underline cursor-pointer"
+              >
+                <Info className="w-3.5 h-3.5" />
+                <span>MVP Rules (i)</span>
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {mvpCandidates.length > 0 ? (
+                mvpCandidates.map((row, idx) => (
+                  <div
+                    key={row.playerId}
+                    className="flex items-center justify-between gap-2 bg-slate-950/90 px-3 py-2 rounded-xl border border-slate-800"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-5 text-[11px] font-black text-slate-400 shrink-0">
+                        {idx + 1}.
+                      </span>
+                      <PlayerMiniAvatar
+                        player={
+                          playerMap?.[row.playerId] || { name: row.name }
+                        }
+                        sizeClass="w-7 h-7"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-black text-white truncate">
+                          {row.name}
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate">
+                          Bat {row.runs}({row.ballsFaced}) • Bowl {row.wickets}W (
+                          {formatOversFromBalls(row.ballsBowled, safeBpo)}) • Dots{" "}
+                          {row.dotBallsBowled}
+                        </div>
+                      </div>
+                    </div>
+
+                    <span className="text-sm font-black text-purple-300 shrink-0">
+                      {row.mvpPoints}
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <div className="text-center py-4 text-slate-400">
+                  MVP गुण उपलब्ध नाहीत.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showMvpRulesModal && (
+          <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-4 space-y-3 text-xs text-slate-200 max-h-[85vh] overflow-y-auto">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <span className="font-black text-sm text-amber-300">
+                  {MVP_RULES_META.title}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowMvpRulesModal(false)}
+                  className="p-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-black text-amber-300">Batting Points</div>
+                <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                  {MVP_RULES_META.batting.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                <div className="font-black text-emerald-300">Bowling Points</div>
+                <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                  {MVP_RULES_META.bowling.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                <div className="font-black text-purple-300">Fielding Points</div>
+                <ul className="list-disc pl-4 space-y-1 text-slate-300">
+                  {MVP_RULES_META.fielding.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2 text-xs">
       <div className="font-black text-amber-300 uppercase">
@@ -955,5 +1559,5 @@ export default function MatchCentreTabsView({
       </div>
     </div>
   );
-  // === SECTION 10: STATS & INFO TAB END ===
+  // === SECTION 10: MATCH-WISE STATS (3 SUB-TABS: BAT | BOWL | MVP + (i) RULES) & INFO TAB END ===
 }

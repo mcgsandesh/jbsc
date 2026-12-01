@@ -12,7 +12,7 @@ import {
   CheckCircle2,
   Image as ImageIcon,
   Layers,
-  BarChart3
+  Award
 } from "lucide-react";
 import {
   MATCH_FORMATS,
@@ -27,13 +27,77 @@ import {
   getPlayers,
   getMatches,
   computeGroupPointsTable,
-  computeTournamentStats,
   formatOversFromBalls
 } from "../../services/scoringLocalEngine";
 import { uploadToImgbb } from "../../services/imageUploadService";
 import { showSuccess, showError } from "../../utils/alert";
+import { db } from "../../config/firebase";
+import {
+  fetchTournamentAwardsOnce,
+  buildTournamentStatsAndAwardLists,
+  saveUserSelectedTournamentAwards
+} from "../../services/tournamentAwardsAndSync";
+import TournamentAwardsAndStatsPanel from "./TournamentAwardsAndStatsPanel";
+import EndTournamentPopupModal from "./EndTournamentPopupModal";
 
 const PRESET_GROUPS = ["Group A", "Group B", "Group C", "Group D"];
+
+// === SECTION 01: AVATAR & LOGO CIRCLE HELPER FOR HOME PODIUM & MATCHES START ===
+function getMediaUrl(obj = {}) {
+  return (
+    obj?.photoUrl ||
+    obj?.avatarUrl ||
+    obj?.imageUrl ||
+    obj?.logoUrl ||
+    obj?.photo ||
+    obj?.avatar ||
+    obj?.image ||
+    obj?.logo ||
+    ""
+  );
+}
+
+function HomeCircleMedia({
+  name = "",
+  obj = null,
+  sizeClass = "w-14 h-14",
+  ringClass = "border-amber-400/50"
+}) {
+  const [imgErr, setImgErr] = useState(false);
+  const src = getMediaUrl(obj || {});
+
+  useEffect(() => {
+    setImgErr(false);
+  }, [src]);
+
+  const initials =
+    String(name || obj?.name || "?")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() || "")
+      .join("") || "?";
+
+  if (src && !imgErr) {
+    return (
+      <img
+        src={src}
+        alt={name || obj?.name || "Media"}
+        onError={() => setImgErr(true)}
+        className={`${sizeClass} rounded-full object-cover object-top bg-slate-950 border-2 ${ringClass} shrink-0`}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClass} rounded-full bg-slate-800 border-2 ${ringClass} text-amber-300 text-xs font-black flex items-center justify-center shrink-0`}
+    >
+      {initials}
+    </div>
+  );
+}
+// === SECTION 01: AVATAR & LOGO CIRCLE HELPER FOR HOME PODIUM & MATCHES END ===
 
 export default function TournamentHubView({
   selectedTournamentId = "",
@@ -42,11 +106,15 @@ export default function TournamentHubView({
   onOpenTeamsView,
   onOpenMatchesView
 }) {
-  // === SECTION: COMPONENT STATE START ===
+  // === SECTION 02: COMPONENT STATE START ===
   const [tournaments, setTournaments] = useState([]);
   const [teams, setTeams] = useState([]);
   const [players, setPlayers] = useState([]);
   const [matches, setMatches] = useState([]);
+  const [savedAwardsDoc, setSavedAwardsDoc] = useState(null);
+  const [endTournamentModalOpen, setEndTournamentModalOpen] = useState(false);
+
+  const [groupManageModalOpen, setGroupManageModalOpen] = useState(false);
 
   // Top level: "list" | "form" | "tournament_detail"
   const [viewMode, setViewMode] = useState("list");
@@ -75,9 +143,9 @@ export default function TournamentHubView({
   const [newPointGroupName, setNewPointGroupName] = useState("");
   const [selectedPointGroup, setSelectedPointGroup] = useState("");
   const [teamToAddInPointGroup, setTeamToAddInPointGroup] = useState("");
-  // === SECTION: COMPONENT STATE END ===
+  // === SECTION 02: COMPONENT STATE END ===
 
-  // === SECTION: DATA LOAD & DERIVED STATE START ===
+  // === SECTION 03: DATA LOAD & DERIVED STATE START ===
   const refreshAll = () => {
     const trnList = getTournaments();
     const tmList = getTeams();
@@ -89,7 +157,10 @@ export default function TournamentHubView({
     setPlayers(plList);
     setMatches(mtList);
 
-    if (selectedTournamentId && trnList.some((t) => t.id === selectedTournamentId)) {
+    if (
+      selectedTournamentId &&
+      trnList.some((t) => t.id === selectedTournamentId)
+    ) {
       setActiveTournamentId(selectedTournamentId);
     }
   };
@@ -102,6 +173,22 @@ export default function TournamentHubView({
     () => tournaments.find((t) => t.id === activeTournamentId) || null,
     [tournaments, activeTournamentId]
   );
+
+  useEffect(() => {
+    let active = true;
+    const loadSavedAwards = async () => {
+      if (!activeTournament?.id || !db) {
+        if (active) setSavedAwardsDoc(null);
+        return;
+      }
+      const docData = await fetchTournamentAwardsOnce(db, activeTournament.id);
+      if (active) setSavedAwardsDoc(docData);
+    };
+    loadSavedAwards();
+    return () => {
+      active = false;
+    };
+  }, [activeTournament?.id]);
 
   useEffect(() => {
     if (activeTournament?.groups?.length > 0) {
@@ -118,6 +205,11 @@ export default function TournamentHubView({
   const teamMap = useMemo(
     () => Object.fromEntries(teams.map((t) => [t.id, t])),
     [teams]
+  );
+
+  const playerMap = useMemo(
+    () => Object.fromEntries(players.map((p) => [p.id, p])),
+    [players]
   );
 
   const tournamentTeams = useMemo(() => {
@@ -137,13 +229,26 @@ export default function TournamentHubView({
     return computeGroupPointsTable(activeTournament, matches, teams);
   }, [activeTournament, matches, teams]);
 
-  const tournamentStats = useMemo(() => {
-    if (!activeTournament) return { topBatters: [], topBowlers: [] };
-    return computeTournamentStats(activeTournament.id, matches, players);
-  }, [activeTournament, matches, players]);
-  // === SECTION: DATA LOAD & DERIVED STATE END ===
+  const homeSummaryBundle = useMemo(() => {
+    const { fullStats, batsmanCandidates, bowlerCandidates } =
+      buildTournamentStatsAndAwardLists(tournamentMatches, playerMap);
 
-  // === SECTION: FORM & TOURNAMENT HANDLERS START ===
+    const topBatter = batsmanCandidates?.[0] || null;
+    const topBowler = bowlerCandidates?.[0] || null;
+    const totalSixes = (fullStats || []).reduce(
+      (s, r) => s + Number(r.sixes || 0),
+      0
+    );
+    const totalFours = (fullStats || []).reduce(
+      (s, r) => s + Number(r.fours || 0),
+      0
+    );
+
+    return { topBatter, topBowler, totalSixes, totalFours };
+  }, [tournamentMatches, playerMap]);
+  // === SECTION 03: DATA LOAD & DERIVED STATE END ===
+
+  // === SECTION 04: FORM, END-TOURNAMENT & TOURNAMENT HANDLERS START ===
   const resetForm = () => {
     setEditingId(null);
     setName("");
@@ -190,14 +295,14 @@ export default function TournamentHubView({
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-const openTournamentDetail = (trnId, initialTab = "home") => {
-  setActiveTournamentId(trnId);
-  setDetailTab(initialTab);
-  setViewMode("tournament_detail");
-  if (onSelectTournament) onSelectTournament(trnId);
-  if (onTournamentScopeChange) onTournamentScopeChange(true);
-  window.scrollTo({ top: 0, behavior: "smooth" });
-};
+  const openTournamentDetail = (trnId, initialTab = "home") => {
+    setActiveTournamentId(trnId);
+    setDetailTab(initialTab);
+    setViewMode("tournament_detail");
+    if (onSelectTournament) onSelectTournament(trnId);
+    if (onTournamentScopeChange) onTournamentScopeChange(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const toggleGroupSelection = (grpName) => {
     setSelectedGroups((prev) => {
@@ -304,6 +409,67 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
     }
   };
 
+  const handleSaveEndTournamentSelection = async (payload) => {
+    if (!activeTournament?.id) return;
+
+    updateTournament(activeTournament.id, {
+      winnerTeamId: payload.winnerTeamId || "",
+      runnerTeamId: payload.runnerTeamId || "",
+      playerOfTournament: payload.playerOfTournament || null,
+      bestBatsman: payload.bestBatsman || null,
+      bestBowler: payload.bestBowler || null,
+      status: "completed"
+    });
+
+    if (db) {
+      const bundle = buildTournamentStatsAndAwardLists(
+        tournamentMatches,
+        playerMap
+      );
+      await saveUserSelectedTournamentAwards(
+        db,
+        activeTournament.id,
+        activeTournament.name || "",
+        {
+          winnerTeam: payload.winnerTeamId
+            ? {
+                teamId: payload.winnerTeamId,
+                name: payload.winnerTeamName
+              }
+            : null,
+          runnerTeam: payload.runnerTeamId
+            ? {
+                teamId: payload.runnerTeamId,
+                name: payload.runnerTeamName
+              }
+            : null,
+          manOfTheSeries: payload.playerOfTournament || null,
+          bestBatsman: payload.bestBatsman || null,
+          bestBowler: payload.bestBowler || null
+        },
+        bundle
+      );
+    }
+
+    setSavedAwardsDoc((prev) => ({
+      ...(prev || {}),
+      winnerTeamId: payload.winnerTeamId || "",
+      runnerTeamId: payload.runnerTeamId || "",
+      playerOfTournament: payload.playerOfTournament || null,
+      selectedAwards: {
+        ...(prev?.selectedAwards || {}),
+        manOfTheSeries: payload.playerOfTournament || null
+      },
+      updatedAt: new Date().toISOString()
+    }));
+
+    refreshAll();
+    showSuccess(
+      "सेव्ह झाले",
+      "Winner, Runner आणि Player Of Tournament सेव्ह केले आहेत."
+    );
+  };
+
   const handleDeleteTournament = (trn) => {
     deleteTournament(trn.id);
     if (activeTournamentId === trn.id) {
@@ -351,9 +517,9 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
     refreshAll();
     showSuccess("संघ काढला", `${selectedPointGroup} मधून संघ काढला.`);
   };
-  // === SECTION: FORM & TOURNAMENT HANDLERS END ===
+  // === SECTION 04: FORM, END-TOURNAMENT & TOURNAMENT HANDLERS END ===
 
-  // === SECTION: SUB-VIEW CREATE / EDIT TOURNAMENT START ===
+  // === SECTION 05: SUB-VIEW CREATE / EDIT TOURNAMENT START ===
   if (viewMode === "form") {
     return (
       <div className="space-y-3.5 text-white">
@@ -422,7 +588,6 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
               />
             </div>
 
-            {/* Start Date & End Date Side-by-Side on Mobile */}
             <div className="sm:col-span-2 grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">
@@ -449,7 +614,6 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
               </div>
             </div>
 
-            {/* Banner Upload + Change */}
             <div className="sm:col-span-2 space-y-2 bg-slate-950/80 p-3 rounded-2xl border border-slate-800">
               <div className="flex items-center justify-between gap-2">
                 <label className="text-xs font-bold text-slate-200">
@@ -486,7 +650,6 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
             </div>
           </div>
 
-          {/* Match Format Decided Here: One Day vs Test (2 Innings/Side) */}
           <div className="space-y-2 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
             <div className="text-xs font-black text-amber-300">
               स्पर्धेचा डाव प्रकार (One Day / Test)
@@ -517,7 +680,6 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
             </div>
           </div>
 
-          {/* League vs Single + Easy Group Chips */}
           <div className="space-y-3 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
             <div className="text-xs font-black text-amber-300">
               स्पर्धेचा रचना प्रकार (Mode)
@@ -619,41 +781,66 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
       </div>
     );
   }
-  // === SECTION: SUB-VIEW CREATE / EDIT TOURNAMENT END ===
+  // === SECTION 05: SUB-VIEW CREATE / EDIT TOURNAMENT END ===
 
-  // === SECTION: SUB-VIEW TOURNAMENT DETAIL (HOME | TEAMS | MATCHES | POINTS | STATISTICS) START ===
+  // === SECTION 06: SUB-VIEW TOURNAMENT DETAIL (HOME | TEAMS | MATCHES | POINTS | STATISTICS) START ===
   if (viewMode === "tournament_detail" && activeTournament) {
     const pointGroupNames = activeTournament.groups || [];
     const activePointRows = pointsByGroup[selectedPointGroup] || [];
-    const activePointTeamIds = activeTournament.groupTeams?.[selectedPointGroup] || [];
+    const activePointTeamIds =
+      activeTournament.groupTeams?.[selectedPointGroup] || [];
+
+    const winnerTeamObj = activeTournament.winnerTeamId
+      ? teamMap[activeTournament.winnerTeamId]
+      : null;
+    const runnerTeamObj = activeTournament.runnerTeamId
+      ? teamMap[activeTournament.runnerTeamId]
+      : null;
+    const potData =
+      activeTournament.playerOfTournament ||
+      savedAwardsDoc?.playerOfTournament ||
+      savedAwardsDoc?.selectedAwards?.manOfTheSeries ||
+      null;
+    const potPlayerObj = potData?.playerId ? playerMap[potData.playerId] : null;
 
     return (
       <div className="space-y-3.5 text-white">
-        {/* Back to Tournaments + Edit Button */}
+        {/* Top Action Bar */}
         <div className="flex items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800">
-         <button
-  type="button"
-  onClick={() => {
-    setViewMode("list");
-    if (onTournamentScopeChange) onTournamentScopeChange(false);
-  }}
-  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
->
-  <ArrowLeft className="w-3.5 h-3.5" />
-  <span>स्पर्धा यादी</span>
-</button>
-
           <button
             type="button"
-            onClick={() => openEditSubView(activeTournament)}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black cursor-pointer"
+            onClick={() => {
+              setViewMode("list");
+              if (onTournamentScopeChange) onTournamentScopeChange(false);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 cursor-pointer"
           >
-            <Pencil className="w-3.5 h-3.5" />
-            <span>Edit स्पर्धा</span>
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>स्पर्धा यादी</span>
           </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setEndTournamentModalOpen(true)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-amber-400/15 hover:bg-amber-400/25 text-amber-300 border border-amber-400/40 text-xs font-black cursor-pointer"
+            >
+              <Award className="w-3.5 h-3.5" />
+              <span>Winner / POT</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openEditSubView(activeTournament)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Edit</span>
+            </button>
+          </div>
         </div>
 
-        {/* Context-Aware Tournament Sub-View Tabs (Single-Line Horizontal Scroll) */}
+        {/* Context-Aware Tournament Sub-View Tabs */}
         <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap bg-slate-900 p-1.5 rounded-2xl border border-slate-800 [&::-webkit-scrollbar]:hidden [scrollbar-width:none]">
           <button
             type="button"
@@ -669,7 +856,9 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
 
           <button
             type="button"
-            onClick={() => onOpenTeamsView && onOpenTeamsView(activeTournament.id)}
+            onClick={() =>
+              onOpenTeamsView && onOpenTeamsView(activeTournament.id)
+            }
             className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-black bg-slate-800/80 text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
           >
             Teams ({tournamentTeams.length})
@@ -710,12 +899,13 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
           </button>
         </div>
 
-        {/* 1.1 HOME SUB-VIEW */}
+        {/* 1.1 HOME SUB-VIEW (PODIUM + TOP PLAYERS + BOUNDARIES + RECENT MATCHES) */}
         {detailTab === "home" && (
           <div className="space-y-3.5">
+            {/* Banner + Title + Winner / POT / Runner Podium */}
             <div className="bg-slate-900 rounded-2xl border border-slate-800 overflow-hidden">
               {activeTournament.bannerUrl && (
-                <div className="w-full h-32 bg-black overflow-hidden">
+                <div className="w-full h-28 bg-black overflow-hidden">
                   <img
                     src={activeTournament.bannerUrl}
                     alt={activeTournament.name}
@@ -724,34 +914,166 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
                 </div>
               )}
 
-              <div className="p-4 space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30">
-                    {activeTournament.club} • Season {activeTournament.season}
-                  </span>
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-200">
-                    {activeTournament.format === MATCH_FORMATS.TEST
-                      ? "Test (2 Innings/Side)"
-                      : "One Day"}
-                  </span>
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-amber-300">
-                    {activeTournament.mode === "league" ? "League" : "Single Match"}
-                  </span>
+              <div className="p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30">
+                      {activeTournament.club} • Season {activeTournament.season}
+                    </span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-200">
+                      {activeTournament.format === MATCH_FORMATS.TEST
+                        ? "Test"
+                        : "One Day"}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setEndTournamentModalOpen(true)}
+                    className="text-[11px] font-black text-amber-300 hover:underline cursor-pointer"
+                  >
+                    {winnerTeamObj || potData
+                      ? "बदला (Winner / POT)"
+                      : "+ Winner & POT निवडा"}
+                  </button>
                 </div>
 
                 <h1 className="text-lg sm:text-xl font-black text-white">
                   {activeTournament.name}
                 </h1>
 
-                {(activeTournament.startDate || activeTournament.endDate) && (
-                  <div className="text-xs text-slate-400">
-                    {activeTournament.startDate || "-"} ते{" "}
-                    {activeTournament.endDate || "-"}
-                  </div>
-                )}
+                {/* Podium Row: PLAYER (POT) | WINNER | RUNNER */}
+                <div className="grid grid-cols-3 items-end gap-2 bg-slate-950/90 p-3 rounded-2xl border border-slate-800">
+                  {/* Left: PLAYER (POT) */}
+                  <button
+                    type="button"
+                    onClick={() => setEndTournamentModalOpen(true)}
+                    className="flex flex-col items-center gap-1.5 text-center cursor-pointer group"
+                  >
+                    <span className="px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-400/40 text-[9px] font-black uppercase">
+                      PLAYER
+                    </span>
+                    <HomeCircleMedia
+                      name={potData?.name || potPlayerObj?.name || "POT"}
+                      obj={potPlayerObj || { name: potData?.name }}
+                      sizeClass="w-12 h-12"
+                      ringClass="border-purple-400/60"
+                    />
+                    <span className="text-[11px] font-black text-white line-clamp-1 group-hover:text-amber-300">
+                      {potData?.name || potPlayerObj?.name || "Select Player"}
+                    </span>
+                  </button>
 
-                {/* Shortcut Buttons: Start / Schedule Match & Create Group */}
-                <div className="grid grid-cols-2 gap-2 pt-2">
+                  {/* Center: WINNER */}
+                  <button
+                    type="button"
+                    onClick={() => setEndTournamentModalOpen(true)}
+                    className="flex flex-col items-center gap-1.5 text-center cursor-pointer group"
+                  >
+                    <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black uppercase">
+                      WINNER
+                    </span>
+                    <HomeCircleMedia
+                      name={winnerTeamObj?.name || "Winner"}
+                      obj={winnerTeamObj}
+                      sizeClass="w-16 h-16"
+                      ringClass="border-amber-400"
+                    />
+                    <span className="text-xs font-black text-amber-300 line-clamp-1">
+                      {winnerTeamObj?.name || "Select Team"}
+                    </span>
+                  </button>
+
+                  {/* Right: RUNNER */}
+                  <button
+                    type="button"
+                    onClick={() => setEndTournamentModalOpen(true)}
+                    className="flex flex-col items-center gap-1.5 text-center cursor-pointer group"
+                  >
+                    <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 text-[9px] font-black uppercase">
+                      RUNNER
+                    </span>
+                    <HomeCircleMedia
+                      name={runnerTeamObj?.name || "Runner"}
+                      obj={runnerTeamObj}
+                      sizeClass="w-12 h-12"
+                      ringClass="border-slate-600"
+                    />
+                    <span className="text-[11px] font-black text-slate-200 line-clamp-1 group-hover:text-amber-300">
+                      {runnerTeamObj?.name || "Select Team"}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Best Batsman & Best Bowler Badges under Podium */}
+                <div className="grid grid-cols-2 gap-2">
+                  {(() => {
+                    const bestBatData =
+                      activeTournament.bestBatsman ||
+                      savedAwardsDoc?.selectedAwards?.bestBatsman ||
+                      null;
+                    const bestBatPl = bestBatData?.playerId
+                      ? playerMap[bestBatData.playerId]
+                      : null;
+
+                    const bestBowlData =
+                      activeTournament.bestBowler ||
+                      savedAwardsDoc?.selectedAwards?.bestBowler ||
+                      null;
+                    const bestBowlPl = bestBowlData?.playerId
+                      ? playerMap[bestBowlData.playerId]
+                      : null;
+
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setEndTournamentModalOpen(true)}
+                          className="flex items-center gap-2.5 bg-slate-950/90 hover:border-amber-400/50 p-2.5 rounded-xl border border-slate-800 text-left cursor-pointer"
+                        >
+                          <HomeCircleMedia
+                            name={bestBatData?.name || "Batsman"}
+                            obj={bestBatPl || { name: bestBatData?.name }}
+                            sizeClass="w-9 h-9"
+                            ringClass="border-amber-400/50"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[9px] font-black uppercase text-amber-300">
+                              Best Batsman
+                            </div>
+                            <div className="text-xs font-black text-white truncate">
+                              {bestBatData?.name || "Select Player"}
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setEndTournamentModalOpen(true)}
+                          className="flex items-center gap-2.5 bg-slate-950/90 hover:border-emerald-400/50 p-2.5 rounded-xl border border-slate-800 text-left cursor-pointer"
+                        >
+                          <HomeCircleMedia
+                            name={bestBowlData?.name || "Bowler"}
+                            obj={bestBowlPl || { name: bestBowlData?.name }}
+                            sizeClass="w-9 h-9"
+                            ringClass="border-emerald-400/50"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-[9px] font-black uppercase text-emerald-300">
+                              Best Bowler
+                            </div>
+                            <div className="text-xs font-black text-white truncate">
+                              {bestBowlData?.name || "Select Player"}
+                            </div>
+                          </div>
+                        </button>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                {/* Shortcut Buttons */}
+                <div className="grid grid-cols-2 gap-2 pt-1">
                   <button
                     type="button"
                     onClick={() =>
@@ -776,85 +1098,212 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
               </div>
             </div>
 
-            {/* Selected Teams Preview */}
+            {/* Top Players (Most Runs & Most Wickets) */}
+            <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2.5">
+              <div className="text-xs font-black text-amber-300 uppercase">
+                Top Players
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="bg-slate-950/90 p-3 rounded-2xl border border-slate-800 flex flex-col items-center text-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">
+                    Most Runs
+                  </span>
+                  <span className="text-2xl font-black text-white">
+                    {homeSummaryBundle.topBatter?.runs ?? 0}
+                  </span>
+                  <HomeCircleMedia
+                    name={homeSummaryBundle.topBatter?.name || "Batter"}
+                    obj={
+                      homeSummaryBundle.topBatter
+                        ? playerMap[homeSummaryBundle.topBatter.playerId]
+                        : null
+                    }
+                    sizeClass="w-11 h-11"
+                  />
+                  <span className="text-xs font-black text-amber-300 truncate max-w-full">
+                    {homeSummaryBundle.topBatter?.name || "-"}
+                  </span>
+                  <span className="text-[10px] text-slate-400 truncate max-w-full">
+                    {homeSummaryBundle.topBatter
+                      ? teamMap[
+                          playerMap[homeSummaryBundle.topBatter.playerId]?.teamId
+                        ]?.name || ""
+                      : ""}
+                  </span>
+                </div>
+
+                <div className="bg-slate-950/90 p-3 rounded-2xl border border-slate-800 flex flex-col items-center text-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">
+                    Most Wickets
+                  </span>
+                  <span className="text-2xl font-black text-white">
+                    {homeSummaryBundle.topBowler?.wickets ?? 0}
+                  </span>
+                  <HomeCircleMedia
+                    name={homeSummaryBundle.topBowler?.name || "Bowler"}
+                    obj={
+                      homeSummaryBundle.topBowler
+                        ? playerMap[homeSummaryBundle.topBowler.playerId]
+                        : null
+                    }
+                    sizeClass="w-11 h-11"
+                    ringClass="border-emerald-400/50"
+                  />
+                  <span className="text-xs font-black text-emerald-300 truncate max-w-full">
+                    {homeSummaryBundle.topBowler?.name || "-"}
+                  </span>
+                  <span className="text-[10px] text-slate-400 truncate max-w-full">
+                    {homeSummaryBundle.topBowler
+                      ? teamMap[
+                          playerMap[homeSummaryBundle.topBowler.playerId]?.teamId
+                        ]?.name || ""
+                      : ""}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Tournament Boundaries (Sixes & Fours) */}
+            <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2.5">
+              <div className="text-xs font-black text-amber-300 uppercase">
+                Tournament Boundaries
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="bg-slate-950/90 p-3 rounded-2xl border border-slate-800 text-center space-y-1">
+                  <div className="text-[11px] font-bold text-slate-400">
+                    Sixes
+                  </div>
+                  <div className="text-2xl font-black text-amber-400">
+                    {homeSummaryBundle.totalSixes}
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/90 p-3 rounded-2xl border border-slate-800 text-center space-y-1">
+                  <div className="text-[11px] font-bold text-slate-400">
+                    Fours
+                  </div>
+                  <div className="text-2xl font-black text-emerald-400">
+                    {homeSummaryBundle.totalFours}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Recent Matches Cards (Reference Style) */}
             <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2.5">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-black text-white">
-                  निवडलेले संघ ({tournamentTeams.length})
+                <h2 className="text-xs font-black text-amber-300 uppercase">
+                  Recent Matches ({tournamentMatches.length})
                 </h2>
                 <button
                   type="button"
                   onClick={() =>
-                    onOpenTeamsView && onOpenTeamsView(activeTournament.id)
+                    onOpenMatchesView &&
+                    onOpenMatchesView(activeTournament.id)
                   }
-                  className="text-xs font-black text-amber-300 hover:underline cursor-pointer"
+                  className="text-[11px] font-black text-amber-300 hover:underline cursor-pointer"
                 >
-                  Manage Teams →
+                  सर्व सामने →
                 </button>
               </div>
 
-              {tournamentTeams.length > 0 ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {tournamentTeams.map((tm) => (
-                    <div
-                      key={tm.id}
-                      onClick={() =>
-                        onOpenTeamsView &&
-                        onOpenTeamsView(activeTournament.id)
-                      }
-                      className="flex items-center gap-2 bg-slate-950 p-2 rounded-xl border border-slate-800 text-xs font-bold cursor-pointer hover:border-amber-400/50"
-                    >
-                      {tm.logoUrl ? (
-                        <img
-                          src={tm.logoUrl}
-                          alt={tm.name}
-                          className="w-7 h-7 rounded-full object-contain bg-black border border-slate-700 p-0.5 shrink-0"
-                        />
-                      ) : (
-                        <div className="w-7 h-7 rounded-full bg-slate-800 text-amber-300 text-[10px] font-black flex items-center justify-center shrink-0">
-                          {(tm.shortName || tm.name || "TM")
-                            .slice(0, 2)
-                            .toUpperCase()}
-                        </div>
-                      )}
-                      <span className="truncate text-white">{tm.name}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-xs text-slate-400">
-                  अद्याप कोणताही संघ जोडलेला नाही.
-                </div>
-              )}
-            </div>
-
-            {/* Recent Matches Summary */}
-            <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2">
-              <h2 className="text-sm font-black text-white">
-                सामने ({tournamentMatches.length})
-              </h2>
               {tournamentMatches.length > 0 ? (
-                <div className="space-y-2">
-                  {tournamentMatches.slice(0, 4).map((m) => {
-                    const inn =
-                      m.innings?.[m.activeInningsIndex || 0] || m.innings?.[0];
+                <div className="space-y-2.5">
+                  {tournamentMatches.slice(0, 5).map((m) => {
+                    const tA = teamMap[m.teamAId];
+                    const tB = teamMap[m.teamBId];
+                    const inn1 = m.innings?.[0];
+                    const inn2 = m.innings?.[1];
+                    const statusBadge =
+                      m.status === "completed"
+                        ? "Completed"
+                        : m.status === "live"
+                        ? "LIVE"
+                        : "Scheduled";
+
+                    const metaLine = [
+                      m.roundName || m.stageName || m.groupName || "Match",
+                      activeTournament.format === MATCH_FORMATS.TEST
+                        ? "Test"
+                        : "One Day",
+                      m.matchDate || m.date || ""
+                    ]
+                      .filter(Boolean)
+                      .join(", ");
+
                     return (
                       <div
                         key={m.id}
-                        className="flex items-center justify-between bg-slate-950 px-3 py-2 rounded-xl border border-slate-800 text-xs"
+                        onClick={() =>
+                          onOpenMatchesView &&
+                          onOpenMatchesView(activeTournament.id, m.id)
+                        }
+                        className="bg-slate-950/90 hover:border-amber-400/50 p-3 rounded-2xl border border-slate-800 space-y-2 cursor-pointer transition"
                       >
-                        <div className="font-bold text-white truncate">
-                          {teamMap[m.teamAId]?.name || "Team 1"} vs{" "}
-                          {teamMap[m.teamBId]?.name || "Team 2"}
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                          <span className="truncate">{metaLine}</span>
+                          <span
+                            className={`font-black shrink-0 ${
+                              statusBadge === "LIVE"
+                                ? "text-rose-400"
+                                : statusBadge === "Completed"
+                                ? "text-emerald-400"
+                                : "text-amber-300"
+                            }`}
+                          >
+                            {statusBadge}
+                          </span>
                         </div>
-                        <div className="text-amber-300 font-black shrink-0 ml-2">
-                          {inn && m.status !== "scheduled"
-                            ? `${inn.runs}/${inn.wickets} (${formatOversFromBalls(
-                                inn.legalBalls,
-                                m.ballsPerOver
-                              )})`
-                            : m.status}
+
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <HomeCircleMedia
+                              name={tA?.name || "Team A"}
+                              obj={tA}
+                              sizeClass="w-7 h-7"
+                              ringClass="border-slate-700"
+                            />
+                            <span className="text-xs font-black text-white truncate">
+                              {tA?.name || "Team A"}
+                            </span>
+                          </div>
+                          <span className="text-xs font-black text-amber-300 shrink-0">
+                            {inn1 && m.status !== "scheduled"
+                              ? `${inn1.runs}-${inn1.wickets} (${formatOversFromBalls(
+                                  inn1.legalBalls,
+                                  m.ballsPerOver
+                                )})`
+                              : "-"}
+                          </span>
                         </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <HomeCircleMedia
+                              name={tB?.name || "Team B"}
+                              obj={tB}
+                              sizeClass="w-7 h-7"
+                              ringClass="border-slate-700"
+                            />
+                            <span className="text-xs font-black text-white truncate">
+                              {tB?.name || "Team B"}
+                            </span>
+                          </div>
+                          <span className="text-xs font-black text-slate-200 shrink-0">
+                            {inn2 && m.status !== "scheduled"
+                              ? `${inn2.runs}-${inn2.wickets} (${formatOversFromBalls(
+                                  inn2.legalBalls,
+                                  m.ballsPerOver
+                                )})`
+                              : "-"}
+                          </span>
+                        </div>
+
+                        {m.resultText && (
+                          <div className="text-[11px] font-black text-emerald-300 pt-0.5">
+                            {m.resultText}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -868,97 +1317,45 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
           </div>
         )}
 
-        {/* 1.4 POINTS SUB-VIEW (CREATE GROUP + ADD/REMOVE TEAM IN GROUP + NRR TABLE) */}
+        {/* 1.4 POINTS SUB-VIEW (DIRECT POINTS TABLE TOP + MANAGE GROUPS POPUP) */}
         {detailTab === "points" && (
           <div className="space-y-3.5">
-            <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-3">
-              <div className="text-sm font-black text-amber-300">
-                Create Group & Group Teams
-              </div>
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={newPointGroupName}
-                  onChange={(e) => setNewPointGroupName(e.target.value)}
-                  placeholder="नवीन ग्रुप नाव (उदा. Group C)"
-                  className="flex-1 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                />
-                <button
-                  type="button"
-                  onClick={handleCreatePointGroup}
-                  className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer shrink-0"
-                >
-                  + Create Group
-                </button>
-              </div>
-
-              {pointGroupNames.length > 0 && (
-                <>
-                  <div className="flex flex-wrap gap-1.5">
-                    {pointGroupNames.map((g) => (
-                      <button
-                        key={g}
-                        type="button"
-                        onClick={() => setSelectedPointGroup(g)}
-                        className={`px-3 py-1 rounded-xl text-xs font-black cursor-pointer ${
-                          selectedPointGroup === g
-                            ? "bg-amber-400 text-slate-950"
-                            : "bg-slate-800 text-slate-300 hover:text-white"
-                        }`}
-                      >
-                        {g}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={teamToAddInPointGroup}
-                      onChange={(e) => setTeamToAddInPointGroup(e.target.value)}
-                      className="flex-1 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                    >
-                      <option value="">ग्रुपमध्ये जोडण्यासाठी संघ निवडा...</option>
-                      {tournamentTeams.map((tm) => (
-                        <option key={tm.id} value={tm.id}>
-                          {tm.name}
-                        </option>
-                      ))}
-                    </select>
+            {/* Group Switcher + Manage Groups Popup Trigger */}
+            <div className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {pointGroupNames.length > 0 ? (
+                  pointGroupNames.map((g) => (
                     <button
+                      key={g}
                       type="button"
-                      onClick={handleAddTeamInPointGroup}
-                      className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black cursor-pointer shrink-0"
+                      onClick={() => setSelectedPointGroup(g)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer ${
+                        selectedPointGroup === g
+                          ? "bg-amber-400 text-slate-950"
+                          : "bg-slate-800 text-slate-300 hover:text-white"
+                      }`}
                     >
-                      Add Team
+                      {g}
                     </button>
-                  </div>
+                  ))
+                ) : (
+                  <span className="text-xs text-slate-400 font-bold">
+                    अद्याप ग्रुप तयार केलेले नाहीत.
+                  </span>
+                )}
+              </div>
 
-                  {activePointTeamIds.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {activePointTeamIds.map((tid) => (
-                        <span
-                          key={tid}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
-                        >
-                          <span>{teamMap[tid]?.name || tid}</span>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveTeamFromPointGroup(tid)}
-                            className="text-rose-400 hover:text-rose-300 cursor-pointer"
-                            title="Remove from Group"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
+              <button
+                type="button"
+                onClick={() => setGroupManageModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer shrink-0"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Manage Groups</span>
+              </button>
             </div>
 
-            {/* Points Table with NRR */}
+            {/* Direct Points Table with NRR */}
             <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2.5">
               <div className="text-sm font-black text-white">
                 {selectedPointGroup || "Points Table"} (M, W, L, P, NRR)
@@ -979,29 +1376,45 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
                   </thead>
                   <tbody className="divide-y divide-slate-800/80">
                     {activePointRows.length > 0 ? (
-                      activePointRows.map((row, idx) => (
-                        <tr key={row.teamId}>
-                          <td className="py-2.5 pr-2 text-slate-400 font-bold">
-                            {idx + 1}
-                          </td>
-                          <td className="py-2.5 px-2 font-black text-white">
-                            {row.teamName}
-                          </td>
-                          <td className="py-2.5 px-2 text-center">{row.played}</td>
-                          <td className="py-2.5 px-2 text-center text-amber-300 font-bold">
-                            {row.won}
-                          </td>
-                          <td className="py-2.5 px-2 text-center text-rose-400">
-                            {row.lost}
-                          </td>
-                          <td className="py-2.5 px-2 text-center font-black text-amber-400">
-                            {row.points}
-                          </td>
-                          <td className="py-2.5 pl-2 text-right font-mono text-slate-200">
-                            {row.nrr > 0 ? `+${row.nrr}` : row.nrr}
-                          </td>
-                        </tr>
-                      ))
+                      activePointRows.map((row, idx) => {
+                        const tmObj = teamMap[row.teamId] || {
+                          id: row.teamId,
+                          name: row.teamName
+                        };
+                        return (
+                          <tr key={row.teamId}>
+                            <td className="py-2.5 pr-2 text-slate-400 font-bold">
+                              {idx + 1}
+                            </td>
+                            <td className="py-2.5 px-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <HomeCircleMedia
+                                  name={row.teamName}
+                                  obj={tmObj}
+                                  sizeClass="w-7 h-7"
+                                  ringClass="border-slate-700"
+                                />
+                                <span className="font-black text-white truncate">
+                                  {row.teamName}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-2 text-center">{row.played}</td>
+                            <td className="py-2.5 px-2 text-center text-amber-300 font-bold">
+                              {row.won}
+                            </td>
+                            <td className="py-2.5 px-2 text-center text-rose-400">
+                              {row.lost}
+                            </td>
+                            <td className="py-2.5 px-2 text-center font-black text-amber-400">
+                              {row.points}
+                            </td>
+                            <td className="py-2.5 pl-2 text-right font-mono text-slate-200">
+                              {row.nrr > 0 ? `+${row.nrr}` : row.nrr}
+                            </td>
+                          </tr>
+                        );
+                      })
                     ) : (
                       <tr>
                         <td
@@ -1016,77 +1429,164 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
                 </table>
               </div>
             </div>
+
+            {/* Create Group & Group Teams Popup Modal */}
+            {groupManageModalOpen && (
+              <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+                <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3.5 text-white">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                    <span className="text-sm font-black text-amber-300">
+                      Create Group & Group Teams
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setGroupManageModalOpen(false)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 text-xs font-bold text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      बंद करा
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={newPointGroupName}
+                      onChange={(e) => setNewPointGroupName(e.target.value)}
+                      placeholder="नवीन ग्रुप नाव (उदा. Group C)"
+                      className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCreatePointGroup}
+                      className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer shrink-0"
+                    >
+                      + Create Group
+                    </button>
+                  </div>
+
+                  {pointGroupNames.length > 0 && (
+                    <div className="space-y-3 pt-1">
+                      <div className="flex flex-wrap gap-1.5">
+                        {pointGroupNames.map((g) => (
+                          <button
+                            key={g}
+                            type="button"
+                            onClick={() => setSelectedPointGroup(g)}
+                            className={`px-3 py-1 rounded-xl text-xs font-black cursor-pointer ${
+                              selectedPointGroup === g
+                                ? "bg-amber-400 text-slate-950"
+                                : "bg-slate-800 text-slate-300 hover:text-white"
+                            }`}
+                          >
+                            {g}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={teamToAddInPointGroup}
+                          onChange={(e) =>
+                            setTeamToAddInPointGroup(e.target.value)
+                          }
+                          className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                        >
+                          <option value="">
+                            ग्रुपमध्ये जोडण्यासाठी संघ निवडा...
+                          </option>
+                          {tournamentTeams.map((tm) => (
+                            <option key={tm.id} value={tm.id}>
+                              {tm.name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={handleAddTeamInPointGroup}
+                          className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black cursor-pointer shrink-0"
+                        >
+                          Add Team
+                        </button>
+                      </div>
+
+                      {activePointTeamIds.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {activePointTeamIds.map((tid) => (
+                            <span
+                              key={tid}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200"
+                            >
+                              <span>{teamMap[tid]?.name || tid}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRemoveTeamFromPointGroup(tid)
+                                }
+                                className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                                title="Remove from Group"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* 1.5 STATISTICS SUB-VIEW */}
         {detailTab === "statistics" && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2.5">
-              <div className="flex items-center gap-2 text-sm font-black text-amber-300">
-                <BarChart3 className="w-4 h-4" />
-                <span>Most Runs (Batting)</span>
-              </div>
-              {tournamentStats.topBatters.length > 0 ? (
-                <div className="divide-y divide-slate-800/80 text-xs">
-                  {tournamentStats.topBatters.slice(0, 8).map((b, i) => (
-                    <div
-                      key={b.playerId}
-                      className="py-2 flex items-center justify-between"
-                    >
-                      <span className="font-bold text-white">
-                        {i + 1}. {b.playerName}{" "}
-                        {b.playerCode ? `(${b.playerCode})` : ""}
-                      </span>
-                      <span className="font-mono font-black text-amber-300">
-                        {b.runs} ({b.balls}) • 6s:{b.sixes}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-xs text-slate-400 py-3">
-                  अद्याप फलंदाजी आकडेवारी नाही.
-                </div>
-              )}
-            </div>
-
-            <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-2.5">
-              <div className="flex items-center gap-2 text-sm font-black text-amber-300">
-                <BarChart3 className="w-4 h-4" />
-                <span>Most Wickets (Bowling)</span>
-              </div>
-              {tournamentStats.topBowlers.length > 0 ? (
-                <div className="divide-y divide-slate-800/80 text-xs">
-                  {tournamentStats.topBowlers.slice(0, 8).map((bw, i) => (
-                    <div
-                      key={bw.playerId}
-                      className="py-2 flex items-center justify-between"
-                    >
-                      <span className="font-bold text-white">
-                        {i + 1}. {bw.playerName}{" "}
-                        {bw.playerCode ? `(${bw.playerCode})` : ""}
-                      </span>
-                      <span className="font-mono font-black text-amber-300">
-                        {bw.wickets}W • {bw.runsConceded}R
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-xs text-slate-400 py-3">
-                  अद्याप गोलंदाजी आकडेवारी नाही.
-                </div>
-              )}
-            </div>
-          </div>
+          <TournamentAwardsAndStatsPanel
+            tournamentId={activeTournament.id}
+            tournamentName={activeTournament.name}
+            matches={tournamentMatches}
+            players={players}
+            teams={teams}
+            savedAwardsDoc={savedAwardsDoc}
+            onAwardsSaved={(updatedAwards) => {
+              setSavedAwardsDoc((prev) => ({
+                ...(prev || {}),
+                selectedAwards: updatedAwards,
+                updatedAt: new Date().toISOString()
+              }));
+            }}
+          />
         )}
+
+        {/* End Tournament / Winner / POT Popup Modal */}
+        <EndTournamentPopupModal
+          isOpen={endTournamentModalOpen}
+          tournament={activeTournament}
+          teams={teams}
+          players={players}
+          matches={tournamentMatches}
+          initialSelection={{
+            winnerTeamId: activeTournament.winnerTeamId || "",
+            runnerTeamId: activeTournament.runnerTeamId || "",
+            playerOfTournament: potData,
+            bestBatsman:
+              activeTournament.bestBatsman ||
+              savedAwardsDoc?.selectedAwards?.bestBatsman ||
+              null,
+            bestBowler:
+              activeTournament.bestBowler ||
+              savedAwardsDoc?.selectedAwards?.bestBowler ||
+              null
+          }}
+          onClose={() => setEndTournamentModalOpen(false)}
+          onSaveEndTournament={handleSaveEndTournamentSelection}
+        />
       </div>
     );
   }
-  // === SECTION: SUB-VIEW TOURNAMENT DETAIL (HOME | TEAMS | MATCHES | POINTS | STATISTICS) END ===
+  // === SECTION 06: SUB-VIEW TOURNAMENT DETAIL (HOME | TEAMS | MATCHES | POINTS | STATISTICS) END ===
 
-  // === SECTION: MAIN TOURNAMENT LIST VIEW START ===
+  // === SECTION 07: MAIN TOURNAMENT LIST VIEW START ===
   return (
     <div className="space-y-3.5 text-white">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-900 p-4 rounded-2xl border border-slate-800">
@@ -1233,5 +1733,5 @@ const openTournamentDetail = (trnId, initialTab = "home") => {
       )}
     </div>
   );
-  // === SECTION: MAIN TOURNAMENT LIST VIEW END ===
+  // === SECTION 07: MAIN TOURNAMENT LIST VIEW END ===
 }

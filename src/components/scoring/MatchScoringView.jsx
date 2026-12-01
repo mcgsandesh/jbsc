@@ -1,6 +1,6 @@
 // src/components/scoring/MatchScoringView.jsx
 import React, { useState, useEffect, useMemo } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Award, CheckCircle2 } from "lucide-react";
 import {
   MATCH_FORMATS,
   calculateSingleBallImpact,
@@ -27,31 +27,94 @@ import ScoringKeypad from "./ScoringKeypad";
 import WicketDetailsSheet from "./WicketDetailsSheet";
 import MatchCentreTabsView from "./MatchCentreTabsView";
 
+// === SECTION 01: FIREBASE DB, LIVE SYNC & SAFER MATCH/MOTM IMPORTS START ===
+import { db } from "../../config/firebase";
 import {
   liveSocket,
   saveMatchCheckpoint,
   syncMilestoneToFirebase
 } from "../../services/liveBroadcastAndBackup";
+import {
+  syncSaferMatchToFirebase,
+  saveUserSelectedMotm,
+  computeMatchStatsAndMvpCandidates
+} from "../../services/tournamentAwardsAndSync";
+// === SECTION 01: FIREBASE DB, LIVE SYNC & SAFER MATCH/MOTM IMPORTS END ===
+
+// --- SUB-SECTION 01B: PLAYER PHOTO HELPER FOR MOTM POPUP & BADGE ---
+function resolveMotmPhoto(playerObj = {}) {
+  return (
+    playerObj?.photoUrl ||
+    playerObj?.avatarUrl ||
+    playerObj?.imageUrl ||
+    playerObj?.photo ||
+    playerObj?.avatar ||
+    playerObj?.image ||
+    ""
+  );
+}
+
+function MotmAvatar({ playerObj = null, name = "P", sizeClass = "w-8 h-8" }) {
+  const [imgErr, setImgErr] = useState(false);
+  const src = resolveMotmPhoto(playerObj || {});
+
+  useEffect(() => {
+    setImgErr(false);
+  }, [src]);
+
+  const initials =
+    String(name || playerObj?.name || "P")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() || "")
+      .join("") || "P";
+
+  if (src && !imgErr) {
+    return (
+      <img
+        src={src}
+        alt={name || playerObj?.name || "Player"}
+        onError={() => setImgErr(true)}
+        className={`${sizeClass} rounded-full object-cover object-top bg-slate-800 border border-amber-400/50 shrink-0`}
+      />
+    );
+  }
+
+  return (
+    <span
+      className={`${sizeClass} rounded-full bg-slate-800 border border-slate-700 text-amber-300 text-[10px] font-black flex items-center justify-center shrink-0`}
+    >
+      {initials}
+    </span>
+  );
+}
 
 // === SECTION: MATCH SCORING VIEW COMPONENT START ===
 export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   // === SECTION: STATE START ===
+  // --- SUB-SECTION: CORE DATA & NAVIGATION STATE ---
   const [matches, setMatches] = useState([]);
   const [teams, setTeams] = useState([]);
   const [players, setPlayers] = useState([]);
   const [activeMatchId, setActiveMatchId] = useState(matchId || "");
-
   const [centreTab, setCentreTab] = useState("scoring");
+
+  // --- SUB-SECTION: PICKERS, MODALS & PROMPTS STATE ---
   const [pickerType, setPickerType] = useState(null);
   const [wicketModalType, setWicketModalType] = useState(null); // null | "Caught" | "Stumped" | "Run Out"
   const [pendingDeclareChoice, setPendingDeclareChoice] = useState(null);
   const [confirmPrompt, setConfirmPrompt] = useState(null);
   const [scorerWinnerPick, setScorerWinnerPick] = useState(false);
 
+  // --- SUB-SECTION: OVER, MAGIC BALL & MOTM POPUP STATE ---
   const [mustSelectNextBowler, setMustSelectNextBowler] = useState(false);
   const [lastOverBowlerId, setLastOverBowlerId] = useState("");
   const [magicBallActive, setMagicBallActive] = useState(false);
   const [pendingMagicWicketType, setPendingMagicWicketType] = useState("");
+  const [selectedMotmPlayerId, setSelectedMotmPlayerId] = useState("");
+  const [motmPopupOpen, setMotmPopupOpen] = useState(false);
+  const [savingMotm, setSavingMotm] = useState(false);
   // === SECTION: STATE END ===
 
   // === SECTION: LOAD DATA START ===
@@ -61,15 +124,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     const pl = getPlayers();
     const chosen = matchId || activeMatchId || (mt?.[0]?.id ?? "");
 
-    console.log("[SCORING_LOG][reloadData]", {
-      propMatchId: matchId,
-      prevActiveMatchId: activeMatchId,
-      chosenMatchId: chosen,
-      matchesCount: Array.isArray(mt) ? mt.length : 0,
-      teamsCount: Array.isArray(tm) ? tm.length : 0,
-      playersCount: Array.isArray(pl) ? pl.length : 0
-    });
-
     setMatches(Array.isArray(mt) ? mt : []);
     setTeams(Array.isArray(tm) ? tm : []);
     setPlayers(Array.isArray(pl) ? pl : []);
@@ -77,29 +131,21 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   };
 
   useEffect(() => {
-    console.log("[SCORING_LOG][useEffect matchId]", { matchId, centreTab });
     reloadData();
   }, [matchId]);
 
-  const match = useMemo(() => {
-    const found = matches.find((m) => m.id === activeMatchId) || null;
-    console.log("[SCORING_LOG][match memo]", {
-      activeMatchId,
-      foundMatchId: found?.id || null,
-      status: found?.status || null,
-      activeInningsIndex: found?.activeInningsIndex,
-      inningsCount: found?.innings?.length || 0,
-      allInningsBallsCount: (found?.innings || []).map((inn, i) => ({
-        innIndex: i,
-        battingTeamId: inn?.battingTeamId,
-        bowlingTeamId: inn?.bowlingTeamId,
-        runs: inn?.runs,
-        wickets: inn?.wickets,
-        ballsCount: inn?.balls?.length || 0
-      }))
-    });
-    return found;
-  }, [matches, activeMatchId]);
+  const match = useMemo(
+    () => matches.find((m) => m.id === activeMatchId) || null,
+    [matches, activeMatchId]
+  );
+
+  useEffect(() => {
+    if (match?.manOfTheMatch?.playerId) {
+      setSelectedMotmPlayerId(match.manOfTheMatch.playerId);
+    } else {
+      setSelectedMotmPlayerId("");
+    }
+  }, [match?.id, match?.manOfTheMatch?.playerId]);
 
   const teamMap = useMemo(
     () => Object.fromEntries((teams || []).map((t) => [t.id, t])),
@@ -112,8 +158,8 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   );
   // === SECTION: LOAD DATA END ===
 
-  // === SECTION: LIVE SOCKET & CHECKPOINT SYNC HELPER START ===
-  const syncLiveAndCheckpoint = (
+  // === SECTION 02: LIVE SOCKET, CHECKPOINT & SAFER FIREBASE SYNC HELPER START ===
+  const syncLiveAndCheckpoint = async (
     nextMatchObj,
     reason = "update",
     milestone = ""
@@ -124,17 +170,29 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       reason,
       milestone: milestone || null
     });
+
     try {
       saveMatchCheckpoint(nextMatchObj, reason);
       liveSocket.publishFromLocalMatch(nextMatchObj, teamMap, playerMap);
+
+      // किमान 1 इनिंग पूर्ण झाल्यावर किंवा सामना संपल्यावरच Firebase मध्ये सुरक्षित सेव्ह
+      const shouldSyncSaferFirebase =
+        milestone === "first_innings_end" ||
+        milestone === "match_end" ||
+        nextMatchObj.status === "completed";
+
+      if (shouldSyncSaferFirebase && db) {
+        await syncSaferMatchToFirebase(db, nextMatchObj, playerMap, reason);
+      }
+
       if (milestone === "first_innings_end" || milestone === "match_end") {
-        syncMilestoneToFirebase(null, nextMatchObj, milestone);
+        await syncMilestoneToFirebase(null, nextMatchObj, milestone);
       }
     } catch (err) {
       console.error("[SCORING_LIVE_SYNC] error:", err);
     }
   };
-  // === SECTION: LIVE SOCKET & CHECKPOINT SYNC HELPER END ===
+  // === SECTION 02: LIVE SOCKET, CHECKPOINT & SAFER FIREBASE SYNC HELPER END ===
 
   // === SECTION: INNINGS & FEED START ===
   const inningsArr = Array.isArray(match?.innings) ? match.innings : [];
@@ -149,22 +207,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const battingTeam = currentInn ? teamMap[currentInn.battingTeamId] : null;
   const bowlingTeam = currentInn ? teamMap[currentInn.bowlingTeamId] : null;
 
-  console.log("[SCORING_LOG][currentInn state]", {
-    activeInnIdx,
-    inningsSummary: inningsArr.map((inn, i) => ({
-      idx: i,
-      battingTeamId: inn?.battingTeamId,
-      bowlingTeamId: inn?.bowlingTeamId,
-      runs: inn?.runs,
-      wickets: inn?.wickets,
-      legalBalls: inn?.legalBalls,
-      ballsLen: inn?.balls?.length || 0
-    })),
-    currentInnBallsLen: currentInn?.balls?.length || 0,
-    battingTeamName: battingTeam?.name || null,
-    bowlingTeamName: bowlingTeam?.name || null
-  });
-
   const getTeamRoster = (tm) => {
     if (!tm) return players;
     const ids = Object.keys(tm.squadRoster || {});
@@ -177,13 +219,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   };
 
   const ballsFeedItems = useMemo(() => {
-    if (!currentInn || !match) {
-      console.log("[SCORING_LOG][ballsFeedItems] skipped - missing currentInn or match", {
-        hasMatch: Boolean(match),
-        hasCurrentInn: Boolean(currentInn)
-      });
-      return [];
-    }
+    if (!currentInn || !match) return [];
     const bpoVal = Math.max(1, Number(match.ballsPerOver || 6));
     let runs = Number(currentInn.bonusRuns || 0);
     let wickets = 0;
@@ -239,21 +275,20 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       }
     });
 
-    console.log("[SCORING_LOG][ballsFeedItems built]", {
-      rawBallsCount: currentInn.balls?.length || 0,
-      feedItemsCount: list.length,
-      list
-    });
     return list;
   }, [currentInn, match, playerMap]);
+
+  const motmCandidates = useMemo(() => {
+    if (!match) return [];
+    const { mvpCandidates } = computeMatchStatsAndMvpCandidates(
+      match,
+      playerMap
+    );
+    return mvpCandidates || [];
+  }, [match, playerMap]);
   // === SECTION: INNINGS & FEED END ===
 
   if (!match || !currentInn) {
-    console.log("[SCORING_LOG][render guard] no match or currentInn", {
-      matchId: activeMatchId,
-      hasMatch: Boolean(match),
-      hasCurrentInn: Boolean(currentInn)
-    });
     return (
       <div className="bg-slate-900 text-white rounded-2xl p-6 border border-slate-800 text-center space-y-3">
         <div className="text-sm font-black">सामना निवडलेला नाही</div>
@@ -274,22 +309,17 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const winnerTeam = match.winnerTeamId ? teamMap[match.winnerTeamId] : null;
   const bpo = Math.max(1, Number(match.ballsPerOver || 6));
 
-  // === SECTION: MATCH END HANDLERS START ===
+  // === SECTION: MATCH END & USER MOTM SELECTION HANDLERS START ===
   const checkEndAfterUpdate = (updatedMatch) => {
     if (!updatedMatch) return false;
     const cond = detectMatchEndCondition(updatedMatch);
-    console.log("[SCORING_LOG][checkEndAfterUpdate]", {
-      updatedMatchId: updatedMatch.id,
-      cond
-    });
     if (!cond) return false;
     setConfirmPrompt(cond);
     return true;
   };
 
-  const handleConfirmYes = () => {
+  const handleConfirmYes = async () => {
     if (!confirmPrompt) return;
-    console.log("[SCORING_LOG][handleConfirmYes]", confirmPrompt);
     let latestAfterAction = null;
     let milestoneTag = "";
 
@@ -322,7 +352,11 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       confirmPrompt.type === "tie_prompt" ||
       confirmPrompt.type === "super_over_tie_choice"
     ) {
-      latestAfterAction = startSuperOverInnings(match.id, match.teamAId, match.teamBId);
+      latestAfterAction = startSuperOverInnings(
+        match.id,
+        match.teamAId,
+        match.teamBId
+      );
     }
 
     setMustSelectNextBowler(false);
@@ -331,13 +365,16 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     setScorerWinnerPick(false);
     reloadData();
     if (latestAfterAction) {
-      syncLiveAndCheckpoint(latestAfterAction, confirmPrompt.type, milestoneTag);
+      await syncLiveAndCheckpoint(
+        latestAfterAction,
+        confirmPrompt.type,
+        milestoneTag
+      );
     }
   };
 
-  const handleConfirmNo = () => {
+  const handleConfirmNo = async () => {
     if (!confirmPrompt) return;
-    console.log("[SCORING_LOG][handleConfirmNo]", confirmPrompt);
     if (
       confirmPrompt.type === "tie_prompt" ||
       confirmPrompt.type === "super_over_tie_choice"
@@ -353,16 +390,15 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       setScorerWinnerPick(false);
       reloadData();
       if (tiedMatch) {
-        syncLiveAndCheckpoint(tiedMatch, "match_tied", "match_end");
+        await syncLiveAndCheckpoint(tiedMatch, "match_tied", "match_end");
       }
       return;
     }
     setConfirmPrompt(null);
   };
 
-  const finalizeWinnerByScorer = (winnerId) => {
+  const finalizeWinnerByScorer = async (winnerId) => {
     const wName = teamMap[winnerId]?.name || "Winner";
-    console.log("[SCORING_LOG][finalizeWinnerByScorer]", { winnerId, wName });
     const completedSuper = saveMatchFixture({
       ...match,
       status: "completed",
@@ -373,10 +409,82 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     setScorerWinnerPick(false);
     reloadData();
     if (completedSuper) {
-      syncLiveAndCheckpoint(completedSuper, "super_over_winner", "match_end");
+      await syncLiveAndCheckpoint(
+        completedSuper,
+        "super_over_winner",
+        "match_end"
+      );
     }
   };
-  // === SECTION: MATCH END HANDLERS END ===
+
+ const handleSaveUserMotm = async () => {
+    if (!selectedMotmPlayerId) {
+      showError("खेळाडू निवडा", "कृपया Man of the Match साठी खेळाडू निवडा.");
+      return;
+    }
+    const chosen = motmCandidates.find(
+      (p) => p.playerId === selectedMotmPlayerId
+    );
+    if (!chosen) return;
+
+    const motmPayload = {
+      playerId: chosen.playerId,
+      name: chosen.name,
+      mvpPoints: chosen.mvpPoints,
+      runs: chosen.runs,
+      twos: chosen.twos,
+      fours: chosen.fours,
+      sixes: chosen.sixes,
+      wickets: chosen.wickets,
+      selectedByUser: true
+    };
+
+    setSavingMotm(true);
+    try {
+      const updatedLocal = saveMatchFixture({
+        ...match,
+        manOfTheMatch: motmPayload
+      });
+
+      if (typeof window !== "undefined") {
+  window.localStorage.setItem(`jbsc_motm_${match.id}`, JSON.stringify(motmPayload));
+}
+
+      // Local state मध्ये त्वरित अपडेट जेणेकरून Summary टॅबवर लगेच नाव व फोटो दिसेल
+      setMatches((prev) =>
+        (Array.isArray(prev) ? prev : []).map((m) =>
+          m.id === match.id
+            ? { ...(updatedLocal || m), manOfTheMatch: motmPayload }
+            : m
+        )
+      );
+
+      if (db && match.tournamentId) {
+        await saveUserSelectedMotm(
+          db,
+          match.tournamentId,
+          match.id,
+          chosen
+        );
+      }
+
+      const finalMatchObj = updatedLocal
+        ? { ...updatedLocal, manOfTheMatch: motmPayload }
+        : { ...match, manOfTheMatch: motmPayload };
+
+      saveMatchCheckpoint(finalMatchObj, "motm_selected");
+      liveSocket.publishFromLocalMatch(finalMatchObj, teamMap, playerMap);
+
+      setMotmPopupOpen(false);
+      showSuccess("Man of the Match सेव्ह", `${chosen.name} यांची निवड सेव्ह झाली.`);
+    } catch (err) {
+      console.error("[MOTM_SAVE] error:", err);
+      showError("त्रुटी", "Man of the Match सेव्ह करताना अडचण आली.");
+    } finally {
+      setSavingMotm(false);
+    }
+  };
+  // === SECTION: MATCH END & USER MOTM SELECTION HANDLERS END ===
 
   // === SECTION: SCORING & WICKET HANDLERS START ===
   const ensureCanScore = () => {
@@ -410,20 +518,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     if (!ensureCanScore()) return;
     const prevLegal = Number(currentInn.legalBalls || 0);
 
-    console.log("[SCORING_LOG][commitBall input]", {
-      matchId: match.id,
-      runsValue,
-      extrasType,
-      extrasRuns,
-      isDeclare,
-      ranBetweenWickets,
-      magicBallActive,
-      strikerId: currentInn.strikerId,
-      nonStrikerId: currentInn.nonStrikerId,
-      bowlerId: currentInn.bowlerId,
-      extraOpts
-    });
-
     const updated = recordMatchBall(match.id, {
       runs: runsValue,
       extrasType,
@@ -437,7 +531,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       ...extraOpts
     });
 
-    console.log("[SCORING_LOG][commitBall updated match]", updated);
     if (updated) {
       syncLiveAndCheckpoint(updated, "ball_recorded");
     }
@@ -481,12 +574,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     }
 
     const prevLegal = Number(currentInn.legalBalls || 0);
-    console.log("[SCORING_LOG][handleWicketAction]", {
-      wType,
-      secondOutId,
-      magicBallActive,
-      details
-    });
 
     const updated = recordMatchBall(match.id, {
       runs: details.runs ?? 0,
@@ -541,7 +628,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       <div className="bg-slate-900 text-white rounded-2xl p-5 border-2 border-amber-400 space-y-4 text-xs">
         <div className="text-base font-black text-amber-300">
           {confirmPrompt.type === "end_first_innings"
-            ? "End 1st Innings?"
+            ? "End 1st Innings? (Firebase वर सुरक्षित सेव्ह होईल)"
             : confirmPrompt.type === "end_super_first_innings"
             ? "1st Super Over पूर्ण — 2nd Super Over सुरू करायची का?"
             : confirmPrompt.type === "tie_prompt"
@@ -673,7 +760,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
         isBatsmanPicker={isBatsmanPicker}
         canClose={!(isBowler && mustSelectNextBowler)}
         onSelectPlayer={(pid) => {
-          console.log("[SCORING_LOG][onSelectPlayer]", { pickerType, pid });
           if (pickerType === "magic_victim") {
             const wt = pendingMagicWicketType || "Wicket";
             setPickerType(null);
@@ -748,11 +834,18 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
         const teamAObj = teamMap[match.teamAId];
         const teamBObj = teamMap[match.teamBId];
         const roundLabel =
-          match.roundName || match.stageName || match.round || match.stage || "";
+          match.roundName ||
+          match.stageName ||
+          match.round ||
+          match.stage ||
+          "";
         const matchNoLabel = match.matchNumber
           ? `Match #${match.matchNumber}`
           : "";
-        const dateTimeLabel = [match.matchDate || match.date, match.matchTime || match.time]
+        const dateTimeLabel = [
+          match.matchDate || match.date,
+          match.matchTime || match.time
+        ]
           .filter(Boolean)
           .join(" • ");
 
@@ -768,18 +861,28 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
           const r1 = Number(inn1?.runs || 0);
           const r2 = Number(inn2?.runs || 0);
           if (winnerTeam.id === inn1?.battingTeamId && r1 > r2) {
-            return `${winnerTeam.name} won by ${r1 - r2} run${r1 - r2 === 1 ? "" : "s"}`;
+            return `${winnerTeam.name} won by ${r1 - r2} run${
+              r1 - r2 === 1 ? "" : "s"
+            }`;
           }
           if (winnerTeam.id === inn2?.battingTeamId && r2 > r1) {
             const maxWkts = Math.max(1, Number(match.playersPerSide || 11) - 1);
             const wktsLeft = Math.max(1, maxWkts - Number(inn2?.wickets || 0));
-            return `${winnerTeam.name} won by ${wktsLeft} wicket${wktsLeft === 1 ? "" : "s"}`;
+            return `${winnerTeam.name} won by ${wktsLeft} wicket${
+              wktsLeft === 1 ? "" : "s"
+            }`;
           }
           return `${winnerTeam.name} Won`;
         })();
 
+        const motmData = match?.manOfTheMatch || null;
+        const motmPlayerObj = motmData?.playerId
+          ? playerMap[motmData.playerId] || { name: motmData.name }
+          : null;
+
         return (
           <div className="bg-slate-900 rounded-2xl p-3 border border-slate-800 space-y-2">
+            {/* --- SUB-SECTION: TOP BAR & STATUS --- */}
             <div className="flex items-center justify-between gap-2">
               {onBackToFixtures && (
                 <button
@@ -816,6 +919,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               </span>
             </div>
 
+            {/* --- SUB-SECTION: TEAMS VS ROW --- */}
             <div className="flex items-center justify-center gap-2 bg-slate-950/80 px-2.5 py-1.5 rounded-xl border border-slate-800/80 text-[11px]">
               <div className="flex items-center gap-1.5 min-w-0">
                 {teamAObj?.logoUrl && (
@@ -848,6 +952,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               </div>
             </div>
 
+            {/* --- SUB-SECTION: MAIN LIVE / FINAL SCORE --- */}
             <div className="text-center space-y-0.5">
               <div className="inline-flex items-center justify-center gap-1.5 text-xs font-black text-slate-200 uppercase">
                 {battingTeam?.logoUrl && (
@@ -876,18 +981,48 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               </div>
             </div>
 
+            {/* --- SUB-SECTION: RESULT & SELECTED MOTM DISPLAY IN HEADER --- */}
             {isMatchFinished && (
-              <div className="bg-slate-950 rounded-xl px-3 py-2 border border-emerald-500/40 flex items-center justify-center gap-2">
-                {winnerTeam?.logoUrl && (
-                  <img
-                    src={winnerTeam.logoUrl}
-                    alt={winnerTeam.name}
-                    className="w-5 h-5 rounded-full object-contain bg-black border border-slate-700 p-0.5 shrink-0"
-                  />
-                )}
-                <div className="text-[11px] font-black text-emerald-300 text-center">
-                  {computedFinishMargin}
+              <div className="space-y-1.5">
+                <div className="bg-slate-950 rounded-xl px-3 py-2 border border-emerald-500/40 flex items-center justify-center gap-2">
+                  {winnerTeam?.logoUrl && (
+                    <img
+                      src={winnerTeam.logoUrl}
+                      alt={winnerTeam.name}
+                      className="w-5 h-5 rounded-full object-contain bg-black border border-slate-700 p-0.5 shrink-0"
+                    />
+                  )}
+                  <div className="text-[11px] font-black text-emerald-300 text-center">
+                    {computedFinishMargin}
+                  </div>
                 </div>
+
+                {/* <button
+                  type="button"
+                  onClick={() => setMotmPopupOpen(true)}
+                  className="w-full bg-slate-950 hover:border-purple-400/60 rounded-xl px-3 py-2 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer transition"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <MotmAvatar
+                      playerObj={motmPlayerObj}
+                      name={motmData?.name || "MOTM"}
+                      sizeClass="w-7 h-7"
+                    />
+                    <div className="text-left min-w-0">
+                      <div className="text-[9px] font-black uppercase text-purple-300">
+                        Man of the Match
+                      </div>
+                      <div className="text-xs font-black text-white truncate">
+                        {motmData?.name || "Popup मधून MOTM निवडा"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <span className="inline-flex items-center gap-1 text-[10px] font-black text-amber-300 shrink-0">
+                    <Award className="w-3.5 h-3.5" />
+                    <span>{motmData ? "बदला" : "निवडा"}</span>
+                  </span>
+                </button> */}
               </div>
             )}
           </div>
@@ -908,21 +1043,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
           <button
             key={t.id}
             type="button"
-            onClick={() => {
-              console.log("[SCORING_LOG][tab click]", {
-                nextTab: t.id,
-                matchId: match.id,
-                activeInnIdx,
-                inningsCount: match.innings?.length || 0,
-                inningsDetails: (match.innings || []).map((inn, idx) => ({
-                  idx,
-                  battingTeamId: inn?.battingTeamId,
-                  ballsLen: inn?.balls?.length || 0
-                })),
-                currentInnBalls: currentInn?.balls || []
-              });
-              setCentreTab(t.id);
-            }}
+            onClick={() => setCentreTab(t.id)}
             className={`shrink-0 px-3 py-1 rounded-xl text-xs font-black cursor-pointer ${
               centreTab === t.id
                 ? "bg-amber-400 text-slate-950"
@@ -1036,7 +1157,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
             </button>
           </div>
 
-          {/* === SECTION: RECENT BALLS STRIP START === */}
           <div className="flex items-center gap-1.5 overflow-x-auto bg-slate-900 px-3 py-2 rounded-2xl border border-slate-800">
             {onlyBalls.slice(-12).map((bl) => {
               const tag = bl.isWicket
@@ -1076,7 +1196,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               );
             })}
           </div>
-          {/* === SECTION: RECENT BALLS STRIP END === */}
 
           <ScoringKeypad
             magicBallActive={magicBallActive}
@@ -1131,7 +1250,11 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               const nextInnMatch = startNextInnings(match.id);
               reloadData();
               if (nextInnMatch) {
-                syncLiveAndCheckpoint(nextInnMatch, "next_innings");
+                syncLiveAndCheckpoint(
+                  nextInnMatch,
+                  "next_innings",
+                  "first_innings_end"
+                );
               }
             }}
             onUndo={() => {
@@ -1156,14 +1279,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       {(centreTab !== "scoring" || isMatchFinished) &&
         (() => {
           const passedTab = centreTab === "scoring" ? "scorecard" : centreTab;
-          console.log("[SCORING_LOG][rendering MatchCentreTabsView]", {
-            centreTab,
-            isMatchFinished,
-            passedTab,
-            activeInnIdx,
-            innings: match.innings,
-            ballsFeedItemsCount: ballsFeedItems.length
-          });
           return (
             <MatchCentreTabsView
               tab={passedTab}
@@ -1173,10 +1288,100 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               playerMap={playerMap}
               ballsFeedItems={ballsFeedItems}
               bpo={bpo}
+              onOpenMotmPopup={() => setMotmPopupOpen(true)}
             />
           );
         })()}
       {/* === SECTION: OTHER TABS END === */}
+
+      {/* === SECTION 03: MAN OF THE MATCH POPUP MODAL START === */}
+      {motmPopupOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-3">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md max-h-[85vh] flex flex-col overflow-hidden text-white">
+            <div className="flex items-center justify-between px-4 py-3 bg-slate-950 border-b border-slate-800">
+              <span className="text-sm font-black text-amber-300">
+                Man of the Match निवडा
+              </span>
+              <button
+                type="button"
+                onClick={() => setMotmPopupOpen(false)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 text-xs font-bold text-slate-300 hover:text-white cursor-pointer"
+              >
+                बंद करा
+              </button>
+            </div>
+
+            <div className="overflow-y-auto divide-y divide-slate-800/80 p-2 space-y-1 flex-1 text-xs">
+              {motmCandidates.length > 0 ? (
+                motmCandidates.map((cand, idx) => {
+                  const isSelected = cand.playerId === selectedMotmPlayerId;
+                  const rawPl = playerMap[cand.playerId] || {};
+                  return (
+                    <button
+                      key={cand.playerId}
+                      type="button"
+                      onClick={() => setSelectedMotmPlayerId(cand.playerId)}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-left cursor-pointer transition ${
+                        isSelected
+                          ? "bg-amber-400/20 border border-amber-400"
+                          : "bg-slate-950/70 hover:bg-slate-800/80 border border-transparent"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="text-[11px] font-black text-slate-400 w-4 shrink-0">
+                          {idx + 1}.
+                        </span>
+                        <MotmAvatar
+                          playerObj={rawPl}
+                          name={cand.name}
+                          sizeClass="w-8 h-8"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-black text-white truncate">
+                            {cand.name}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {cand.runs}R (2s:{cand.twos}, 4s:{cand.fours}, 6s:
+                            {cand.sixes}) • {cand.wickets}W
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <div className="text-xs font-black text-purple-300">
+                          {cand.mvpPoints} pts
+                        </div>
+                        {isSelected && (
+                          <div className="inline-flex items-center gap-0.5 text-[10px] font-black text-amber-300">
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>निवडलेला</span>
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="text-center py-6 text-slate-400">
+                  खेळाडूंची आकडेवारी उपलब्ध नाही.
+                </div>
+              )}
+            </div>
+
+            <div className="p-3 bg-slate-950 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={savingMotm || !selectedMotmPlayerId}
+                onClick={handleSaveUserMotm}
+                className="w-full py-2.5 px-4 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                {savingMotm ? "सेव्ह होत आहे..." : "MOTM सेव्ह करा"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* === SECTION 03: MAN OF THE MATCH POPUP MODAL END === */}
     </div>
   );
 }
