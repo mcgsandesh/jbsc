@@ -27,6 +27,12 @@ import ScoringKeypad from "./ScoringKeypad";
 import WicketDetailsSheet from "./WicketDetailsSheet";
 import MatchCentreTabsView from "./MatchCentreTabsView";
 
+import {
+  liveSocket,
+  saveMatchCheckpoint,
+  syncMilestoneToFirebase
+} from "../../services/liveBroadcastAndBackup";
+
 // === SECTION: MATCH SCORING VIEW COMPONENT START ===
 export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   // === SECTION: STATE START ===
@@ -105,6 +111,30 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     [players]
   );
   // === SECTION: LOAD DATA END ===
+
+  // === SECTION: LIVE SOCKET & CHECKPOINT SYNC HELPER START ===
+  const syncLiveAndCheckpoint = (
+    nextMatchObj,
+    reason = "update",
+    milestone = ""
+  ) => {
+    if (!nextMatchObj?.id) return;
+    console.log("[SCORING_LIVE_SYNC]", {
+      matchId: nextMatchObj.id,
+      reason,
+      milestone: milestone || null
+    });
+    try {
+      saveMatchCheckpoint(nextMatchObj, reason);
+      liveSocket.publishFromLocalMatch(nextMatchObj, teamMap, playerMap);
+      if (milestone === "first_innings_end" || milestone === "match_end") {
+        syncMilestoneToFirebase(null, nextMatchObj, milestone);
+      }
+    } catch (err) {
+      console.error("[SCORING_LIVE_SYNC] error:", err);
+    }
+  };
+  // === SECTION: LIVE SOCKET & CHECKPOINT SYNC HELPER END ===
 
   // === SECTION: INNINGS & FEED START ===
   const inningsArr = Array.isArray(match?.innings) ? match.innings : [];
@@ -260,34 +290,39 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const handleConfirmYes = () => {
     if (!confirmPrompt) return;
     console.log("[SCORING_LOG][handleConfirmYes]", confirmPrompt);
+    let latestAfterAction = null;
+    let milestoneTag = "";
 
     if (confirmPrompt.type === "end_first_innings") {
       declareMatchInnings(match.id);
-      startNextInnings(match.id);
+      latestAfterAction = startNextInnings(match.id);
+      milestoneTag = "first_innings_end";
     } else if (confirmPrompt.type === "end_super_first_innings") {
       declareMatchInnings(match.id);
-      startSuperOverInnings(
+      latestAfterAction = startSuperOverInnings(
         match.id,
         currentInn.bowlingTeamId,
         currentInn.battingTeamId
       );
+      milestoneTag = "first_innings_end";
     } else if (
       confirmPrompt.type === "end_match_target_reached" ||
       confirmPrompt.type === "end_match_overs_done_chase_failed"
     ) {
       const wId = confirmPrompt.winnerTeamId || "";
       const wName = teamMap[wId]?.name || "Winner";
-      saveMatchFixture({
+      latestAfterAction = saveMatchFixture({
         ...match,
         status: "completed",
         winnerTeamId: wId,
         resultText: `${wName} Won`
       });
+      milestoneTag = "match_end";
     } else if (
       confirmPrompt.type === "tie_prompt" ||
       confirmPrompt.type === "super_over_tie_choice"
     ) {
-      startSuperOverInnings(match.id, match.teamAId, match.teamBId);
+      latestAfterAction = startSuperOverInnings(match.id, match.teamAId, match.teamBId);
     }
 
     setMustSelectNextBowler(false);
@@ -295,6 +330,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     setConfirmPrompt(null);
     setScorerWinnerPick(false);
     reloadData();
+    if (latestAfterAction) {
+      syncLiveAndCheckpoint(latestAfterAction, confirmPrompt.type, milestoneTag);
+    }
   };
 
   const handleConfirmNo = () => {
@@ -304,7 +342,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       confirmPrompt.type === "tie_prompt" ||
       confirmPrompt.type === "super_over_tie_choice"
     ) {
-      saveMatchFixture({
+      const tiedMatch = saveMatchFixture({
         ...match,
         status: "completed",
         isTied: true,
@@ -314,6 +352,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       setConfirmPrompt(null);
       setScorerWinnerPick(false);
       reloadData();
+      if (tiedMatch) {
+        syncLiveAndCheckpoint(tiedMatch, "match_tied", "match_end");
+      }
       return;
     }
     setConfirmPrompt(null);
@@ -322,7 +363,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const finalizeWinnerByScorer = (winnerId) => {
     const wName = teamMap[winnerId]?.name || "Winner";
     console.log("[SCORING_LOG][finalizeWinnerByScorer]", { winnerId, wName });
-    saveMatchFixture({
+    const completedSuper = saveMatchFixture({
       ...match,
       status: "completed",
       winnerTeamId: winnerId,
@@ -331,6 +372,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     setConfirmPrompt(null);
     setScorerWinnerPick(false);
     reloadData();
+    if (completedSuper) {
+      syncLiveAndCheckpoint(completedSuper, "super_over_winner", "match_end");
+    }
   };
   // === SECTION: MATCH END HANDLERS END ===
 
@@ -394,6 +438,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     });
 
     console.log("[SCORING_LOG][commitBall updated match]", updated);
+    if (updated) {
+      syncLiveAndCheckpoint(updated, "ball_recorded");
+    }
 
     const nextInn =
       updated?.innings?.[updated.activeInningsIndex || 0] ||
@@ -458,6 +505,10 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       nonStrikerId: currentInn.nonStrikerId,
       bowlerId: currentInn.bowlerId
     });
+
+    if (updated) {
+      syncLiveAndCheckpoint(updated, "wicket_recorded");
+    }
 
     const nextInn =
       updated?.innings?.[updated.activeInningsIndex || 0] ||
@@ -692,7 +743,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
 
   return (
     <div className="space-y-2 text-white">
-     {/* === SECTION: SCORE HEADER START === */}
+      {/* === SECTION: SCORE HEADER START === */}
       {(() => {
         const teamAObj = teamMap[match.teamAId];
         const teamBObj = teamMap[match.teamBId];
@@ -705,7 +756,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
           .filter(Boolean)
           .join(" • ");
 
-        // सामना संपल्यास किती runs किंवा wickets ने जिंकले ते अचूक मोजणे
         const computedFinishMargin = (() => {
           if (!isMatchFinished) return "";
           if (match.resultText) return match.resultText;
@@ -730,7 +780,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
 
         return (
           <div className="bg-slate-900 rounded-2xl p-3 border border-slate-800 space-y-2">
-            {/* Top Bar: Back + Tournament/Round/Date + Innings Badge */}
             <div className="flex items-center justify-between gap-2">
               {onBackToFixtures && (
                 <button
@@ -767,7 +816,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               </span>
             </div>
 
-            {/* Teams VS Bar with Logos */}
             <div className="flex items-center justify-center gap-2 bg-slate-950/80 px-2.5 py-1.5 rounded-xl border border-slate-800/80 text-[11px]">
               <div className="flex items-center gap-1.5 min-w-0">
                 {teamAObj?.logoUrl && (
@@ -800,7 +848,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               </div>
             </div>
 
-            {/* Main Active Batting Score */}
             <div className="text-center space-y-0.5">
               <div className="inline-flex items-center justify-center gap-1.5 text-xs font-black text-slate-200 uppercase">
                 {battingTeam?.logoUrl && (
@@ -829,7 +876,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               </div>
             </div>
 
-            {/* Match Result in Small Neat Text */}
             {isMatchFinished && (
               <div className="bg-slate-950 rounded-xl px-3 py-2 border border-emerald-500/40 flex items-center justify-center gap-2">
                 {winnerTeam?.logoUrl && (
@@ -1068,6 +1114,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               if (isMatchFinished) return;
               const updated = applyBonusRuns(match.id, delta);
               reloadData();
+              if (updated) {
+                syncLiveAndCheckpoint(updated, "bonus_runs");
+              }
               checkEndAfterUpdate(updated);
             }}
             onWicketClick={(wt) => handleWicketAction(wt)}
@@ -1079,18 +1128,24 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               })
             }
             onNextInnings={() => {
-              startNextInnings(match.id);
+              const nextInnMatch = startNextInnings(match.id);
               reloadData();
+              if (nextInnMatch) {
+                syncLiveAndCheckpoint(nextInnMatch, "next_innings");
+              }
             }}
             onUndo={() => {
               if (activeInnIdx >= 1 && !(currentInn.balls || []).length) {
                 showError("Undo बंद", "Innings End झाल्यावर Undo होणार नाही.");
                 return;
               }
-              undoLastMatchBall(match.id);
+              const undoneMatch = undoLastMatchBall(match.id);
               setMustSelectNextBowler(false);
               setLastOverBowlerId("");
               reloadData();
+              if (undoneMatch) {
+                syncLiveAndCheckpoint(undoneMatch, "undo_ball");
+              }
             }}
           />
         </div>

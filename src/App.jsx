@@ -26,9 +26,21 @@ import FixtureAndTossView from "./components/scoring/FixtureAndTossView";
 import MatchScoringView from "./components/scoring/MatchScoringView";
 import LiveScoreboard from "./modules/public/LiveScoreboard";
 
-// === SECTION: SCORING ADMIN SUB-VIEW WORKSPACE START ===
+// === SECTION 01: LIVE SCORE & BACKUP IMPORTS START ===
+import PublicAndYoutubeLiveView from "./components/scoring/PublicAndYoutubeLiveView";
+import {
+  getTournaments,
+  getTeams,
+  getPlayers,
+  getMatches
+} from "./services/scoringLocalEngine";
+import { exportAllScoringBackupJson } from "./services/liveBroadcastAndBackup";
+import { showSuccess } from "./utils/alert";
+// === SECTION 01: LIVE SCORE & BACKUP IMPORTS END ===
+
+// === SECTION 02: SCORING ADMIN SUB-VIEW WORKSPACE (WITH PUBLIC LIVE, YOUTUBE LINE & BACKUP) START ===
 function ScoringAdminWorkspace() {
-  // Main top tabs: "tournaments" | "teams" | "matches"
+  // Main top tabs: "tournaments" | "teams" | "matches" | "live_public" | "live_youtube"
   const [step, setStep] = useState("tournaments");
   const [selectedTournamentId, setSelectedTournamentId] = useState("");
   const [selectedTeamId, setSelectedTeamId] = useState("");
@@ -69,6 +81,27 @@ function ScoringAdminWorkspace() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const openLivePreview = (mode) => {
+    const allMt = getMatches();
+    if (!selectedMatchId && allMt.length > 0) {
+      const liveFirst = allMt.find((m) => m.status === "live") || allMt[0];
+      if (liveFirst?.id) setSelectedMatchId(liveFirst.id);
+    }
+    setInsideDetailScope(false);
+    setStep(mode === "youtube" ? "live_youtube" : "live_public");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const handleQuickJsonBackup = () => {
+    exportAllScoringBackupJson({
+      tournaments: getTournaments(),
+      teams: getTeams(),
+      players: getPlayers(),
+      matches: getMatches()
+    });
+    showSuccess("Backup डाउनलोड", "सर्व मॅच व स्कोअर डेटाची JSON फाईल सेव्ह झाली आहे.");
+  };
+
   const backToMainList = () => {
     setInsideDetailScope(false);
     setSelectedTeamId("");
@@ -76,24 +109,41 @@ function ScoringAdminWorkspace() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const availableMatches = getMatches();
+  const activeLiveMatchId =
+    selectedMatchId ||
+    availableMatches.find((m) => m.status === "live")?.id ||
+    availableMatches[0]?.id ||
+    "";
+
   return (
     <div className="space-y-3">
-      {/* Detail/Sub-view मध्ये गेल्यावर मुख्य टॉप बार लपतो; Back केल्यावर पुन्हा दिसतो */}
+      {/* एकाच मेनूमध्ये Tournaments, Teams, Matches, Public Live, YouTube Line आणि JSON Backup */}
       {!insideDetailScope && (
         <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap bg-slate-900 p-1.5 rounded-2xl border border-slate-800 [&::-webkit-scrollbar]:hidden [scrollbar-width:none]">
           {[
             { id: "tournaments", label: "Tournaments" },
             { id: "teams", label: "Teams" },
-            { id: "matches", label: "Matches" }
+            { id: "matches", label: "Matches" },
+            { id: "live_public", label: "Public Live" },
+            { id: "live_youtube", label: "YouTube Line" }
           ].map((item) => (
             <button
               key={item.id}
               type="button"
               onClick={() => {
+                if (item.id === "live_public") {
+                  openLivePreview("public");
+                  return;
+                }
+                if (item.id === "live_youtube") {
+                  openLivePreview("youtube");
+                  return;
+                }
                 setSelectedTeamId("");
                 setStep(item.id);
               }}
-              className={`shrink-0 px-4 py-2 rounded-xl text-xs font-black cursor-pointer transition ${
+              className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-black cursor-pointer transition ${
                 step === item.id
                   ? "bg-amber-400 text-slate-950 shadow-xs"
                   : "bg-slate-800/80 text-slate-300 hover:bg-slate-800 hover:text-white"
@@ -102,6 +152,14 @@ function ScoringAdminWorkspace() {
               {item.label}
             </button>
           ))}
+
+          <button
+            type="button"
+            onClick={handleQuickJsonBackup}
+            className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-black cursor-pointer bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25"
+          >
+            Backup JSON
+          </button>
         </div>
       )}
 
@@ -145,13 +203,44 @@ function ScoringAdminWorkspace() {
           }}
         />
       )}
+
+      {(step === "live_public" || step === "live_youtube") && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800 text-xs text-white">
+            <span className="font-black text-amber-300">
+              {step === "live_youtube"
+                ? "YouTube / OBS Live Score Line"
+                : "Public Live Score Screen (Zero Firebase Reads)"}
+            </span>
+
+            {availableMatches.length > 0 && (
+              <select
+                value={activeLiveMatchId}
+                onChange={(e) => setSelectedMatchId(e.target.value)}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-white max-w-[230px] truncate"
+              >
+                {availableMatches.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.matchLabel || `Match ${m.matchNumber || 1}`} •{" "}
+                    {m.tournamentName || "Match"}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <PublicAndYoutubeLiveView
+            matchId={activeLiveMatchId}
+            initialMode={step === "live_youtube" ? "youtube" : "public"}
+          />
+        </div>
+      )}
     </div>
   );
 }
-// === SECTION: SCORING ADMIN SUB-VIEW WORKSPACE END ===
-// === SECTION: SCORING ADMIN SUB-VIEW WORKSPACE END ===
+// === SECTION 02: SCORING ADMIN SUB-VIEW WORKSPACE (WITH PUBLIC LIVE, YOUTUBE LINE & BACKUP) END ===
 
-// === SECTION: PUBLIC LIVE SCOREBOARD ROUTE WRAPPER START ===
+// === SECTION 03: STANDALONE PUBLIC & OBS YOUTUBE ROUTES START ===
 function PublicLiveScoreboardRoute() {
   const { tournamentId } = useParams();
   const navigate = useNavigate();
@@ -163,7 +252,16 @@ function PublicLiveScoreboardRoute() {
     />
   );
 }
-// === SECTION: PUBLIC LIVE SCOREBOARD ROUTE WRAPPER END ===
+
+function YoutubeLineStandaloneRoute() {
+  const { matchId } = useParams();
+  return (
+    <div className="min-h-screen bg-transparent flex flex-col justify-end p-2">
+      <PublicAndYoutubeLiveView matchId={matchId || ""} initialMode="youtube" />
+    </div>
+  );
+}
+// === SECTION 03: STANDALONE PUBLIC & OBS YOUTUBE ROUTES END ===
 
 export default function App() {
   useEffect(() => {
@@ -182,9 +280,10 @@ export default function App() {
         <Route path="/auction-team" element={<TeamOwnerPortal />} />
         <Route path="/auction-team/:auctionId" element={<TeamOwnerPortal />} />
 
-        {/* Standalone Public Live Cricket Scoreboard */}
+        {/* Standalone Public Live Cricket Scoreboard & OBS YouTube Score Line */}
         <Route path="/live-score" element={<PublicLiveScoreboardRoute />} />
         <Route path="/live-score/:tournamentId" element={<PublicLiveScoreboardRoute />} />
+        <Route path="/youtube-line/:matchId" element={<YoutubeLineStandaloneRoute />} />
 
         {/* Public Routes */}
         <Route path="/" element={<PublicLayout />}>
@@ -196,6 +295,8 @@ export default function App() {
           <Route path="list/:slug" element={<PublicList />} />
           <Route path="/gallery" element={<Gallery />} />
           <Route path="admin/login" element={<Login />} />
+             <Route path="/live-score" element={<PublicLiveScoreboardRoute />} />
+        <Route path="/live-score/:tournamentId" element={<PublicLiveScoreboardRoute />} />
         </Route>
 
         {/* Protected Admin Routes */}

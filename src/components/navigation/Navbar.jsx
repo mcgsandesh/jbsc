@@ -23,12 +23,16 @@ export default function Navbar() {
   // AuthContext मधून चालू युजर तपासणे
   const { currentUser } = useAuth();
 
+  // === SECTION 01: PUBLIC NAV LINKS WITH LIVE SCORE START ===
   const navLinks = [
     { name: "मुख्यपृष्ठ", path: "/", icon: Home },
+    
     { name: "नोंदणी फॉर्म", path: "/register", icon: FileText },
     { name: "सहभाग यादी", path: "/public-list", icon: CheckCircle },
     { name: "आठवणी", path: "/gallery", icon: Images },
+    { name: "लाईव्ह स्कोअर", path: "/live-score", icon: Trophy },
   ];
+  // === SECTION 01: PUBLIC NAV LINKS WITH LIVE SCORE END ===
 
   const isActive = (path) => location.pathname === path;
 

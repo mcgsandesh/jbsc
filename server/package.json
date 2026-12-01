@@ -1,0 +1,12 @@
+{
+  "name": "jbsc-live-ws-server",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "liveServer.js",
+  "scripts": {
+    "start": "node liveServer.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
