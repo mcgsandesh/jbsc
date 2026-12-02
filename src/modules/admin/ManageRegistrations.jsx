@@ -233,28 +233,38 @@ export default function ManageRegistrations() {
     };
   }, [list, selectedEvent]);
 
-  // 5. WhatsApp Link Builder
-  const getWhatsAppLink = (item) => {
-    let mobile = String(item["Mobile"] || item["mobile"] || item["व्हॉट्सॲप नंबर (WhatsApp No)"] || "").replace(/[^0-9]/g, "");
-    if (!mobile) return "#";
-    if (mobile.length === 10) mobile = `91${mobile}`;
+ // 5. WhatsApp Link Builder (with {food} & {tshirt} support)
+const getWhatsAppLink = (item) => {
+  let mobile = String(
+    item["Mobile"] || item["mobile"] || item["व्हॉट्सॲप नंबर (WhatsApp No)"] || ""
+  ).replace(/[^0-9]/g, "");
+  if (!mobile) return "#";
+  if (mobile.length === 10) mobile = `91${mobile}`;
 
-    const fullName = item["Full_Name"] || item["fullName"] || item["पूर्ण नाव (Full Name)"] || "सदस्य";
-    const regId = item["Reg_ID"] || item["regId"] || "-";
-    const amt = item["Amount"] || selectedEvent?.baseAmount || 0;
-    const status = String(item["Payment_Status"] || "Pending");
+  const fullName =
+    item["Full_Name"] ||
+    item["fullName"] ||
+    item["पूर्ण नाव (Full Name)"] ||
+    "सदस्य";
+  const regId = item["Reg_ID"] || item["regId"] || "-";
+  const amt = item["Amount"] || selectedEvent?.baseAmount || 0;
+  const status = String(item["Payment_Status"] || "Pending");
+  const foodChoice = getFoodType(item) || "-";
 
-    let msg = selectedEvent?.whatsappTemplate || "नमस्कार {name}, {event} नोंदणीसाठी धन्यवाद. Reg ID: {regId}, फी: ₹{amount}, स्थिती: {status}.";
-    
-    msg = msg
-      .replace(/{name}/g, fullName)
-      .replace(/{event}/g, selectedEvent?.title || "")
-      .replace(/{regId}/g, regId)
-      .replace(/{amount}/g, String(amt))
-      .replace(/{status}/g, status);
+  let msg =
+    selectedEvent?.whatsappTemplate ||
+    "नमस्कार {name}, {event} नोंदणीसाठी धन्यवाद. Reg ID: {regId}, Food: {food}, फी: ₹{amount}, स्थिती: {status}.";
 
-    return `https://wa.me/${mobile}?text=${encodeURIComponent(msg)}`;
-  };
+  msg = msg
+    .replace(/{name}/g, fullName)
+    .replace(/{event}/g, selectedEvent?.title || "")
+    .replace(/{regId}/g, regId)
+    .replace(/{food}/g, foodChoice)
+    .replace(/{amount}/g, String(amt))
+    .replace(/{status}/g, status);
+
+  return `https://wa.me/${mobile}?text=${encodeURIComponent(msg)}`;
+};
 
   // 6. Payment Action Handler
   const handlePaymentClick = async (row, index) => {
@@ -452,90 +462,112 @@ export default function ManageRegistrations() {
     return matchQuery && matchStatus;
   });
 
-  // 9. PDF Print
-  const handlePrintList = () => {
-    printReport({
-      clubName: "जागेवाला बाबा स्पोर्ट्स क्लब",
-      title: selectedEvent?.title || "Event Registrations",
-      subtitle: "A to Z वर्णानुक्रमे हजेरी व जेवण यादी",
-      sortFn: (row) => 
-        row["Full_Name"] || 
-        row["fullName"] || 
-        row["पूर्ण नाव (Full Name)"] || 
-        row["नाव"] || 
-        row["Name"] || 
-        "",
-      footerNote: "अधिकृत कमिटी प्रत • गोपनीयता कारणास्तव मोबाईल नंबर वगळण्यात आला आहे",
-      stats: [
-        { label: "एकूण अर्ज", value: stats.total },
-        { label: "व्हेज", value: stats.vegCount },
-        { label: "नॉनव्हेज", value: stats.nonVegCount },
-        { label: "Paid", value: stats.paidCount },
-        { label: "Pending", value: `${stats.pendingCount} (₹${stats.pendingAmount})` },
-        { label: "एकूण जमा", value: `₹${stats.paidAmount}` }
-      ],
-      columns: [
-        { 
-          header: "Reg ID", 
-          key: "Reg_ID", 
-          width: "90px",
-          render: (row) => `<b style="font-family: monospace; color: #ea580c;">${row["Reg_ID"] || row["regId"] || "-"}</b>`
-        },
-        { 
-          header: "सहभागी सदस्याचे नाव", 
-          key: "Full_Name",
-          render: (row) => {
-            const name = 
-              row["Full_Name"] || 
-              row["fullName"] || 
-              row["पूर्ण नाव (Full Name)"] || 
-              row["नाव"] || 
-              row["Name"] || 
-              "-";
-            return `<b style="font-size: 11.5px;">${name}</b>`;
-          }
-        },
-        { 
-          header: "जेवण", 
-          align: "center", 
-          width: "65px",
-          render: (row) => {
-            const food = getFoodType(row);
-            if (!food) return "-";
-            const isVeg = food === "Veg";
-            return `<span style="font-size: 9px; font-weight: bold; padding: 2px 6px; border-radius: 4px; ${isVeg ? 'background:#dcfce7; color:#15803d;' : 'background:#ffe4e6; color:#be123c;'}">${food}</span>`;
-          }
-        },
-        { 
-          header: "पेमेंट", 
-          align: "center", 
-          width: "75px",
-          render: (row) => {
-            const status = String(row["Payment_Status"] || "Pending").toLowerCase();
-            const isPaid = status === "paid" || status === "यशस्वी" || status === "free";
-            const mode = row["Payment_Mode"] ? ` (${row["Payment_Mode"]})` : "";
-            return `<span style="font-weight: bold; color: ${isPaid ? '#15803d' : '#b45309'};">${isPaid ? 'Paid' + mode : 'Pending'}</span>`;
-          }
-        },
-        { 
-          header: "जेवण कूपन", 
-          align: "center", 
-          width: "65px",
-          render: (row) => {
-            const served = String(row["Food_Status"] || "").toLowerCase() === "served";
-            return served ? "<b style='color:#15803d; font-size: 9px;'>मिळाले</b>" : `<div style="width:14px; height:14px; border:1.5px solid #94a3b8; border-radius:3px; margin:0 auto;"></div>`;
-          }
-        },
-        { 
-          header: "प्रवेश सही", 
-          align: "center", 
-          width: "55px",
-          render: () => `<div style="width:14px; height:14px; border:1.5px solid #94a3b8; border-radius:3px; margin:0 auto;"></div>`
+ // 9. PDF Print (Current selected event title)
+const handlePrintList = () => {
+  const currentEventTitle = selectedEvent?.title || "Event Registrations";
+  printReport({
+    clubName: "जागेवाला बाबा स्पोर्ट्स क्लब",
+    title: currentEventTitle,
+    eventTitle: currentEventTitle,
+    subtitle: `${currentEventTitle} • A to Z वर्णानुक्रमे हजेरी व जेवण यादी`,
+    sortFn: (row) =>
+      row["Full_Name"] ||
+      row["fullName"] ||
+      row["पूर्ण नाव (Full Name)"] ||
+      row["नाव"] ||
+      row["Name"] ||
+      "",
+    footerNote:
+      "अधिकृत कमिटी प्रत • गोपनीयता कारणास्तव मोबाईल नंबर वगळण्यात आला आहे",
+    stats: [
+      { label: "एकूण अर्ज", value: stats.total },
+      { label: "व्हेज", value: stats.vegCount },
+      { label: "नॉनव्हेज", value: stats.nonVegCount },
+      { label: "Paid", value: stats.paidCount },
+      {
+        label: "Pending",
+        value: `${stats.pendingCount} (₹${stats.pendingAmount})`
+      },
+      { label: "एकूण जमा", value: `₹${stats.paidAmount}` }
+    ],
+    columns: [
+      {
+        header: "Reg ID",
+        key: "Reg_ID",
+        width: "90px",
+        render: (row) =>
+          `<b style="font-family: monospace; color: #ea580c;">${
+            row["Reg_ID"] || row["regId"] || "-"
+          }</b>`
+      },
+      {
+        header: "सहभागी सदस्याचे नाव",
+        key: "Full_Name",
+        render: (row) => {
+          const name =
+            row["Full_Name"] ||
+            row["fullName"] ||
+            row["पूर्ण नाव (Full Name)"] ||
+            row["नाव"] ||
+            row["Name"] ||
+            "-";
+          return `<b style="font-size: 11.5px;">${name}</b>`;
         }
-      ],
-      data: list
-    });
-  };
+      },
+      {
+        header: "जेवण",
+        align: "center",
+        width: "65px",
+        render: (row) => {
+          const food = getFoodType(row);
+          if (!food) return "-";
+          const isVeg = food === "Veg";
+          return `<span style="font-size: 9px; font-weight: bold; padding: 2px 6px; border-radius: 4px; ${
+            isVeg
+              ? "background:#dcfce7; color:#15803d;"
+              : "background:#ffe4e6; color:#be123c;"
+          }">${food}</span>`;
+        }
+      },
+      {
+        header: "पेमेंट",
+        align: "center",
+        width: "75px",
+        render: (row) => {
+          const status = String(
+            row["Payment_Status"] || "Pending"
+          ).toLowerCase();
+          const isPaid =
+            status === "paid" || status === "यशस्वी" || status === "free";
+          const mode = row["Payment_Mode"] ? ` (${row["Payment_Mode"]})` : "";
+          return `<span style="font-weight: bold; color: ${
+            isPaid ? "#15803d" : "#b45309"
+          };">${isPaid ? "Paid" + mode : "Pending"}</span>`;
+        }
+      },
+      {
+        header: "जेवण कूपन",
+        align: "center",
+        width: "65px",
+        render: (row) => {
+          const served =
+            String(row["Food_Status"] || "").toLowerCase() === "served";
+          return served
+            ? "<b style='color:#15803d; font-size: 9px;'>मिळाले</b>"
+            : `<div style="width:14px; height:14px; border:1.5px solid #94a3b8; border-radius:3px; margin:0 auto;"></div>`;
+        }
+      },
+      {
+        header: "प्रवेश सही",
+        align: "center",
+        width: "55px",
+        render: () =>
+          `<div style="width:14px; height:14px; border:1.5px solid #94a3b8; border-radius:3px; margin:0 auto;"></div>`
+      }
+    ],
+    data: list
+  });
+};
 
   return (
     <div className="w-full space-y-4 font-sans pb-10">

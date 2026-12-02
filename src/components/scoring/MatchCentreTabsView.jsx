@@ -203,71 +203,141 @@ async function generateAndExportSummaryImage(
   shareMode = false
 ) {
   const bpo = Math.max(1, Number(match?.ballsPerOver || 6));
-  const inningsList = Array.isArray(match?.innings) ? match.innings.slice(0, 2) : [];
-  const tAName = teamMap?.[match?.teamAId]?.name || "Team A";
-  const tBName = teamMap?.[match?.teamBId]?.name || "Team B";
+  const inningsList = Array.isArray(match?.innings)
+    ? match.innings.slice(0, 2)
+    : [];
+  const tAName = (teamMap?.[match?.teamAId]?.name || "TEAM A").toUpperCase();
+  const tBName = (teamMap?.[match?.teamBId]?.name || "TEAM B").toUpperCase();
+  const clubName =
+    match?.clubName || match?.club || "Jagewala Baba Sports Club";
+  const matchNumberText = `MATCH #${match?.matchNumber || 1}`;
+  const matchTypeText = String(
+    match?.matchType ||
+      match?.stage ||
+      match?.roundName ||
+      match?.category ||
+      ""
+  ).trim();
 
-  const width = 1080;
-  const height = 1320;
+  const cleanMotm = String(motmName || "").trim();
+  const hasMotm =
+    Boolean(cleanMotm) && cleanMotm.toLowerCase() !== "not selected";
+
+  const dateLabel =
+    match?.date ||
+    new Date().toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "short",
+      year: "numeric"
+    });
+
+  const width = 1280;
+  const innBlockH = 225;
+  const topHeaderH = 150;
+  const winnerBannerH = 74;
+  const footerGap = 22;
+  const footerH = 78;
+  const mainCardH = topHeaderH + inningsList.length * innBlockH + winnerBannerH;
+  const height = 28 + mainCardH + footerGap + footerH + 28;
+
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d");
 
-  ctx.fillStyle = "#020617";
+  // Outer dark backdrop
+  ctx.fillStyle = "#080c12";
   ctx.fillRect(0, 0, width, height);
 
-  drawRoundedRect(ctx, 40, 40, width - 80, height - 80, 36);
-  ctx.fillStyle = "#0f172a";
-  ctx.fill();
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = "#334155";
-  ctx.stroke();
+  // Main card with dark teal-slate gradient
+  ctx.save();
+  drawRoundedRect(ctx, 28, 28, width - 56, mainCardH, 26);
+  ctx.clip();
 
-  drawRoundedRect(ctx, 70, 70, width - 140, 145, 24);
-  ctx.fillStyle = "#1e293b";
+  const bgGrad = ctx.createLinearGradient(0, 28, width, 28 + mainCardH);
+  bgGrad.addColorStop(0, "#102830");
+  bgGrad.addColorStop(0.55, "#0d1721");
+  bgGrad.addColorStop(1, "#09111a");
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(28, 28, width - 56, mainCardH);
+
+  // Subtle decorative teal highlights
+  ctx.fillStyle = "rgba(45, 212, 191, 0.08)";
+  ctx.beginPath();
+  ctx.moveTo(28, 28);
+  ctx.lineTo(420, 28);
+  ctx.lineTo(28, 240);
+  ctx.closePath();
   ctx.fill();
 
-  ctx.fillStyle = "#fbbf24";
-  ctx.font = "900 30px sans-serif";
+  ctx.fillStyle = "rgba(20, 184, 166, 0.09)";
+  ctx.beginPath();
+  ctx.moveTo(width - 28, 28);
+  ctx.lineTo(width - 28, 210);
+  ctx.lineTo(540, 28);
+  ctx.closePath();
+  ctx.fill();
+
+  // Top-Left: SUMMARY + Tournament + Match Number (No Document ID)
+  ctx.fillStyle = "#f1f5f9";
+  ctx.font = "900 44px sans-serif";
+  ctx.fillText("SUMMARY", 86, 90);
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "800 17px sans-serif";
   ctx.fillText(
-    `${match?.tournamentName || "CRICKET MATCH"} • MATCH #${match?.matchNumber || 1}`,
-    105,
-    125
+    `${(match?.tournamentName || "CRICKET MATCH").toUpperCase()}`,
+    86,
+    118
   );
 
-  ctx.fillStyle = "#e2e8f0";
-  ctx.font = "700 24px sans-serif";
-  ctx.fillText(`${tAName}  VS  ${tBName}`, 105, 178);
+  ctx.fillStyle = "#fbbf24";
+  ctx.font = "900 18px sans-serif";
+  ctx.fillText(matchNumberText, 86, 142);
 
-  let yPos = 245;
+  // Top-Right: Teams VS + Match Type (if available)
+  ctx.fillStyle = "rgba(226, 232, 240, 0.78)";
+  ctx.font = "800 18px sans-serif";
+  const vsLabel = `${tAName} VS ${tBName}`;
+  const vsW = ctx.measureText(vsLabel).width;
+  ctx.fillText(vsLabel, width - 86 - vsW, 84);
+
+  if (matchTypeText) {
+    ctx.fillStyle = "#2dd4bf";
+    ctx.font = "900 22px sans-serif";
+    const mtLabel = matchTypeText.toUpperCase();
+    const mtW = ctx.measureText(mtLabel).width;
+    ctx.fillText(mtLabel, width - 86 - mtW, 118);
+  }
+
+  let yPos = 28 + topHeaderH;
+
   inningsList.forEach((innItem, idx) => {
-    const bTeamName =
-      teamMap?.[innItem.battingTeamId]?.name || `Innings ${idx + 1}`;
-    const scoreStr = `${innItem.runs}/${innItem.wickets} (${formatOversFromBalls(
-      innItem.legalBalls,
-      bpo
-    )} Ov)`;
+    const bTeamName = (
+      teamMap?.[innItem.battingTeamId]?.name || `INNINGS ${idx + 1}`
+    ).toUpperCase();
+    const oversStr = `Overs ${formatOversFromBalls(innItem.legalBalls, bpo)}`;
+    const scoreStr = `${innItem.runs}-${innItem.wickets}`;
 
-    drawRoundedRect(ctx, 70, yPos, width - 140, 340, 24);
-    ctx.fillStyle = "#020617";
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = "#1e293b";
-    ctx.stroke();
-
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = "#2dd4bf";
     ctx.font = "900 28px sans-serif";
-    ctx.fillText(bTeamName, 105, yPos + 52);
+    ctx.fillText(bTeamName, 86, yPos + 36);
 
-    ctx.fillStyle = "#fbbf24";
-    ctx.font = "900 28px sans-serif";
-    const sw = ctx.measureText(scoreStr).width;
-    ctx.fillText(scoreStr, width - 105 - sw, yPos + 52);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "700 22px sans-serif";
+    const ovW = ctx.measureText(oversStr).width;
+    ctx.fillText(oversStr, width - 250 - ovW, yPos + 36);
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "900 32px sans-serif";
+    const scW = ctx.measureText(scoreStr).width;
+    ctx.fillText(scoreStr, width - 86 - scW, yPos + 36);
 
     const statsEntries = Object.entries(innItem.playerStats || {});
     const topBat = statsEntries
-      .filter(([, st]) => Number(st.balls || 0) > 0 || Number(st.runs || 0) > 0)
+      .filter(
+        ([, st]) => Number(st.balls || 0) > 0 || Number(st.runs || 0) > 0
+      )
       .sort((a, b) => Number(b[1].runs || 0) - Number(a[1].runs || 0))
       .slice(0, 3);
 
@@ -280,59 +350,122 @@ async function generateAndExportSummaryImage(
       )
       .slice(0, 3);
 
-    topBat.forEach(([pid, st], bIdx) => {
-      const pName = playerMap?.[pid]?.name || pid;
-      const lineY = yPos + 115 + bIdx * 66;
-      ctx.fillStyle = "#e2e8f0";
-      ctx.font = "700 23px sans-serif";
-      ctx.fillText(`${pName}${!st.out ? "*" : ""}`, 105, lineY);
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "700 21px monospace";
-      ctx.fillText(`${st.runs} (${st.balls})`, 105, lineY + 27);
-    });
+    const maxRows = Math.max(topBat.length, topBowl.length, 1);
+    for (let rIdx = 0; rIdx < maxRows; rIdx++) {
+      const rowY = yPos + 54 + rIdx * 46;
+      ctx.fillStyle =
+        rIdx % 2 === 0
+          ? "rgba(255, 255, 255, 0.05)"
+          : "rgba(255, 255, 255, 0.02)";
+      ctx.fillRect(82, rowY, width - 164, 42);
 
-    topBowl.forEach(([pid, st], wIdx) => {
-      const pName = playerMap?.[pid]?.name || pid;
-      const lineY = yPos + 115 + wIdx * 66;
-      const bStat = `${st.wickets}/${st.runsConceded} (${formatOversFromBalls(
-        st.ballsBowled,
-        bpo
-      )})`;
-      ctx.fillStyle = "#e2e8f0";
-      ctx.font = "700 23px sans-serif";
-      const nw = ctx.measureText(pName).width;
-      ctx.fillText(pName, width - 105 - nw, lineY);
+      const batEntry = topBat[rIdx];
+      if (batEntry) {
+        const [pid, st] = batEntry;
+        const pName = playerMap?.[pid]?.name || pid;
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "700 21px sans-serif";
+        ctx.fillText(pName, 102, rowY + 28);
 
-      ctx.fillStyle = "#34d399";
-      ctx.font = "700 21px monospace";
-      const bw = ctx.measureText(bStat).width;
-      ctx.fillText(bStat, width - 105 - bw, lineY + 27);
-    });
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "800 21px sans-serif";
+        const batScore = `${st.runs}${!st.out ? "*" : ""} (${st.balls})`;
+        const bsW = ctx.measureText(batScore).width;
+        ctx.fillText(batScore, width / 2 - 45 - bsW, rowY + 28);
+      }
 
-    yPos += 365;
+      const bowlEntry = topBowl[rIdx];
+      if (bowlEntry) {
+        const [pid, st] = bowlEntry;
+        const pName = playerMap?.[pid]?.name || pid;
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "700 21px sans-serif";
+        ctx.fillText(pName, width / 2 + 45, rowY + 28);
+
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "800 21px sans-serif";
+        const bowlScore = `${st.wickets} - ${st.runsConceded}`;
+        const bwW = ctx.measureText(bowlScore).width;
+        ctx.fillText(bowlScore, width - 102 - bwW, rowY + 28);
+      }
+    }
+
+    yPos += innBlockH;
   });
 
-  drawRoundedRect(ctx, 70, yPos, width - 140, 110, 22);
-  ctx.fillStyle = "#064e3b";
-  ctx.fill();
-  ctx.fillStyle = "#6ee7b7";
-  ctx.font = "900 21px sans-serif";
-  ctx.fillText("WINNER", 105, yPos + 42);
-  ctx.fillStyle = "#ffffff";
-  ctx.font = "900 29px sans-serif";
-  ctx.fillText(winnerHeadline || "Match Completed", 105, yPos + 84);
+  // Winner teal-cyan ribbon bar
+  const bannerGrad = ctx.createLinearGradient(
+    86,
+    yPos,
+    width - 86,
+    yPos + winnerBannerH
+  );
+  bannerGrad.addColorStop(0, "#134e4a");
+  bannerGrad.addColorStop(0.5, "#1f7a74");
+  bannerGrad.addColorStop(1, "#0f3d42");
+  ctx.fillStyle = bannerGrad;
+  ctx.fillRect(72, yPos + 6, width - 144, winnerBannerH - 12);
 
-  yPos += 130;
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "900 28px sans-serif";
+  const winText = winnerHeadline || "Match Completed";
+  const winW = ctx.measureText(winText).width;
+  ctx.fillText(winText, (width - winW) / 2, yPos + 46);
 
-  drawRoundedRect(ctx, 70, yPos, width - 140, 110, 22);
-  ctx.fillStyle = "#3b0764";
+  ctx.restore();
+
+  // Bottom strip: Left Club & Date | Center MOTM (if set) | Right Tournament & Overs
+  const footerY = 28 + mainCardH + footerGap;
+  drawRoundedRect(ctx, 28, footerY, width - 56, footerH, 10);
+  ctx.fillStyle = "#0e151f";
   ctx.fill();
-  ctx.fillStyle = "#d8b4fe";
-  ctx.font = "900 21px sans-serif";
-  ctx.fillText("MAN OF THE MATCH", 105, yPos + 42);
-  ctx.fillStyle = "#ffffff";
-  ctx.font = "900 29px sans-serif";
-  ctx.fillText(motmName || "Not Selected", 105, yPos + 84);
+
+  const accentGrad = ctx.createLinearGradient(
+    260,
+    footerY,
+    width - 340,
+    footerY
+  );
+  accentGrad.addColorStop(0, "#145352");
+  accentGrad.addColorStop(0.5, "#2dd4bf");
+  accentGrad.addColorStop(1, "#134e4a");
+  ctx.fillStyle = accentGrad;
+  ctx.beginPath();
+  ctx.moveTo(270, footerY + footerH);
+  ctx.lineTo(310, footerY);
+  ctx.lineTo(width - 310, footerY);
+  ctx.lineTo(width - 270, footerY + footerH);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "800 21px sans-serif";
+  ctx.fillText(clubName, 56, footerY + 34);
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "600 15px sans-serif";
+  ctx.fillText(dateLabel, 56, footerY + 58);
+
+  if (hasMotm) {
+    ctx.fillStyle = "#042f2e";
+    ctx.font = "800 13px sans-serif";
+    const motmTag = "MAN OF THE MATCH";
+    const tagW = ctx.measureText(motmTag).width;
+    ctx.fillText(motmTag, (width - tagW) / 2, footerY + 26);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "900 22px sans-serif";
+    const mNameW = ctx.measureText(cleanMotm).width;
+    ctx.fillText(cleanMotm, (width - mNameW) / 2, footerY + 56);
+  }
+
+  const rightFooterText = `${match?.tournamentName || "JBSC"} • ${
+    match?.overs ? `${match.overs} Overs` : `${bpo} Balls/Ov`
+  }`;
+  ctx.fillStyle = "#e2e8f0";
+  ctx.font = "800 20px sans-serif";
+  const rfW = ctx.measureText(rightFooterText).width;
+  ctx.fillText(rightFooterText, width - 56 - rfW, footerY + 46);
 
   const fileName = `${(match?.tournamentName || "Match").replace(
     /\s+/g,

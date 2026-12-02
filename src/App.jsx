@@ -25,28 +25,192 @@ import TournamentTeamsView from "./components/scoring/TournamentTeamsView";
 import FixtureAndTossView from "./components/scoring/FixtureAndTossView";
 import MatchScoringView from "./components/scoring/MatchScoringView";
 import LiveScoreboard from "./modules/public/LiveScoreboard";
+import SuperAdminMasterManagementView from "./components/scoring/SuperAdminMasterManagementView";
+import PlayerProfileView from "./components/scoring/PlayerProfileView";
 
-// === SECTION 01: LIVE SCORE & BACKUP IMPORTS START ===
+// === SECTION 01: LIVE SCORE, BACKUP & CLOUD SYNC IMPORTS START ===
 import PublicAndYoutubeLiveView from "./components/scoring/PublicAndYoutubeLiveView";
 import {
   getTournaments,
   getTeams,
   getPlayers,
-  getMatches
+  getMatches,
+  applyCloudBundleToLocal
 } from "./services/scoringLocalEngine";
 import { exportAllScoringBackupJson } from "./services/liveBroadcastAndBackup";
-import { showSuccess } from "./utils/alert";
-// === SECTION 01: LIVE SCORE & BACKUP IMPORTS END ===
+import { db } from "./config/firebase";
+import {
+  hydrateClubDataLocalFirst,
+  resolveClubId
+} from "./services/scoringCloudSync";
+import { showSuccess, showError } from "./utils/alert";
+// === SECTION 01: LIVE SCORE, BACKUP & CLOUD SYNC IMPORTS END ===
 
-// === SECTION 02: SCORING ADMIN SUB-VIEW WORKSPACE (WITH PUBLIC LIVE, YOUTUBE LINE & BACKUP) START ===
+// === SECTION 01B: SUPERADMIN CHECK FROM FIRESTORE 'users' COLLECTION (WITH LOCAL CACHE) START ===
+const SUPERADMIN_CACHE_KEY = "jbsc_superadmin_role_cache_v1";
+
+function getCurrentUserUidAndEmail() {
+  let uid = "";
+  let email = "";
+
+  try {
+    const keys = [
+      "jbsc_user",
+      "jbsc_auth_user",
+      "currentUser",
+      "authUser",
+      "loggedInUser",
+      "user"
+    ];
+    for (const k of keys) {
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!uid && parsed?.uid) uid = String(parsed.uid).trim();
+      if (!email && (parsed?.email || parsed?.gmail)) {
+        email = String(parsed.email || parsed.gmail).trim().toLowerCase();
+      }
+      const directRole = String(
+        parsed?.role || parsed?.userRole || ""
+      ).toLowerCase();
+      if (directRole === "superadmin") {
+        return { uid, email, cachedRole: "superadmin" };
+      }
+    }
+  } catch {}
+
+  return { uid, email, cachedRole: "" };
+}
+
+function readCachedSuperAdmin(uid = "", email = "") {
+  try {
+    const raw = localStorage.getItem(SUPERADMIN_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const matchesUser =
+      (uid && parsed?.uid === uid) ||
+      (email && parsed?.email === email) ||
+      (!uid && !email);
+    if (matchesUser && typeof parsed?.isSuperAdmin === "boolean") {
+      return parsed.isSuperAdmin;
+    }
+  } catch {}
+  return null;
+}
+
+function writeCachedSuperAdmin(uid = "", email = "", isSuperAdmin = false) {
+  try {
+    localStorage.setItem(
+      SUPERADMIN_CACHE_KEY,
+      JSON.stringify({
+        uid,
+        email,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        checkedAt: Date.now()
+      })
+    );
+  } catch {}
+}
+
+async function fetchSuperAdminRoleFromUsersCollection(firestoreDb) {
+  let { uid, email, cachedRole } = getCurrentUserUidAndEmail();
+
+  if (cachedRole === "superadmin") {
+    writeCachedSuperAdmin(uid, email, true);
+    return true;
+  }
+
+  try {
+    const { getAuth } = await import("firebase/auth");
+    const authUser = getAuth()?.currentUser;
+    if (authUser) {
+      uid = uid || authUser.uid || "";
+      email = email || (authUser.email ? authUser.email.toLowerCase() : "");
+    }
+  } catch {}
+
+  if (!firestoreDb || (!uid && !email)) return false;
+
+  try {
+    const {
+      doc,
+      getDoc,
+      collection,
+      query,
+      where,
+      limit,
+      getDocs
+    } = await import("firebase/firestore");
+
+    if (uid) {
+      const userSnap = await getDoc(doc(firestoreDb, "users", uid));
+      if (userSnap.exists()) {
+        const roleVal = String(userSnap.data()?.role || "")
+          .trim()
+          .toLowerCase();
+        const allowed = roleVal === "superadmin";
+        writeCachedSuperAdmin(uid, email, allowed);
+        return allowed;
+      }
+    }
+
+    if (email) {
+      const q = query(
+        collection(firestoreDb, "users"),
+        where("email", "==", email),
+        limit(1)
+      );
+      const querySnap = await getDocs(q);
+      if (!querySnap.empty) {
+        const docData = querySnap.docs[0].data() || {};
+        const roleVal = String(docData.role || "").trim().toLowerCase();
+        const allowed = roleVal === "superadmin";
+        writeCachedSuperAdmin(uid, email, allowed);
+        return allowed;
+      }
+    }
+
+    writeCachedSuperAdmin(uid, email, false);
+    return false;
+  } catch (err) {
+    console.warn("[SUPERADMIN_USERS_CHECK]", err?.message || err);
+    return false;
+  }
+}
+// === SECTION 01B: SUPERADMIN CHECK FROM FIRESTORE 'users' COLLECTION (WITH LOCAL CACHE) END ===
+
+// === SECTION 02: SCORING ADMIN SUB-VIEW WORKSPACE START ===
 function ScoringAdminWorkspace() {
-  // Main top tabs: "tournaments" | "teams" | "matches" | "live_public" | "live_youtube"
+  // --- SUB-SECTION 02A: WORKSPACE NAVIGATION, ROLE & SYNC STATE ---
+  // Main top tabs: "tournaments" | "teams" | "matches" | "live_public" | "live_youtube" | "master_management" | "player_profile"
   const [step, setStep] = useState("tournaments");
   const [selectedTournamentId, setSelectedTournamentId] = useState("");
   const [selectedTeamId, setSelectedTeamId] = useState("");
   const [selectedMatchId, setSelectedMatchId] = useState("");
+  const [selectedProfilePlayerId, setSelectedProfilePlayerId] = useState("");
+  const [profileReturnStep, setProfileReturnStep] = useState("teams");
   const [insideDetailScope, setInsideDetailScope] = useState(false);
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
 
+  const [isSuperAdmin, setIsSuperAdmin] = useState(() => {
+    const { uid, email, cachedRole } = getCurrentUserUidAndEmail();
+    if (cachedRole === "superadmin") return true;
+    const cachedBool = readCachedSuperAdmin(uid, email);
+    return cachedBool === true;
+  });
+
+  useEffect(() => {
+    let active = true;
+    fetchSuperAdminRoleFromUsersCollection(db).then((allowed) => {
+      if (active) setIsSuperAdmin(Boolean(allowed));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // --- SUB-SECTION 02B: VIEW NAVIGATION HANDLERS ---
   const openTeams = (trnId, teamId = "") => {
     if (trnId) setSelectedTournamentId(trnId);
     if (teamId) {
@@ -81,6 +245,15 @@ function ScoringAdminWorkspace() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const openPlayerProfileView = (playerId, fromStep = "teams") => {
+    if (!playerId) return;
+    setSelectedProfilePlayerId(playerId);
+    setProfileReturnStep(fromStep);
+    setInsideDetailScope(true);
+    setStep("player_profile");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const openLivePreview = (mode) => {
     const allMt = getMatches();
     if (!selectedMatchId && allMt.length > 0) {
@@ -92,6 +265,7 @@ function ScoringAdminWorkspace() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  // --- SUB-SECTION 02C: JSON BACKUP & MANUAL CLOUD SYNC HANDLERS ---
   const handleQuickJsonBackup = () => {
     exportAllScoringBackupJson({
       tournaments: getTournaments(),
@@ -100,6 +274,37 @@ function ScoringAdminWorkspace() {
       matches: getMatches()
     });
     showSuccess("Backup डाउनलोड", "सर्व मॅच व स्कोअर डेटाची JSON फाईल सेव्ह झाली आहे.");
+  };
+
+  const handleManualCloudSync = async () => {
+    if (isCloudSyncing) return;
+    const allTrns = getTournaments();
+    const activeTrn = allTrns.find((t) => t.id === selectedTournamentId) || allTrns[0];
+    const clubId = resolveClubId(null, activeTrn?.club || "JBSC");
+
+    setIsCloudSyncing(true);
+    try {
+      const res = await hydrateClubDataLocalFirst(db, clubId, { force: true });
+      if (res?.ok) {
+        applyCloudBundleToLocal({
+          tournaments: res.tournaments,
+          teams: res.teams,
+          players: res.players
+        });
+        setSyncVersion((v) => v + 1);
+        showSuccess(
+          "Cloud Sync पूर्ण",
+          `${clubId} साठी Tournaments, Teams व Players सिंक झाले.`
+        );
+      } else {
+        showError("Sync अपूर्ण", "Cloud वरून डेटा आणताना अडचण आली.");
+      }
+    } catch (err) {
+      console.warn("[SCORING_CLOUD_SYNC] manual sync error:", err);
+      showError("Sync त्रुटी", "नेटवर्क किंवा परवानगी तपासा.");
+    } finally {
+      setIsCloudSyncing(false);
+    }
   };
 
   const backToMainList = () => {
@@ -118,7 +323,7 @@ function ScoringAdminWorkspace() {
 
   return (
     <div className="space-y-3">
-      {/* एकाच मेनूमध्ये Tournaments, Teams, Matches, Public Live, YouTube Line आणि JSON Backup */}
+      {/* --- SUB-SECTION 02D: TOP MENU BAR (TABS, BACKUP JSON, CLOUD SYNC & SUPERADMIN MANAGEMENT) --- */}
       {!insideDetailScope && (
         <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap bg-slate-900 p-1.5 rounded-2xl border border-slate-800 [&::-webkit-scrollbar]:hidden [scrollbar-width:none]">
           {[
@@ -160,11 +365,41 @@ function ScoringAdminWorkspace() {
           >
             Backup JSON
           </button>
+
+          <button
+            type="button"
+            disabled={isCloudSyncing}
+            onClick={handleManualCloudSync}
+            className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-black cursor-pointer bg-sky-500/15 text-sky-300 border border-sky-500/35 hover:bg-sky-500/25 disabled:opacity-50"
+            title="Cloud मधून Tournaments, Teams व Players सिंक करा"
+          >
+            {isCloudSyncing ? "Syncing..." : "☁️ Sync"}
+          </button>
+
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedTeamId("");
+                setStep("master_management");
+              }}
+              className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-black cursor-pointer transition ${
+                step === "master_management"
+                  ? "bg-purple-400 text-slate-950 shadow-xs"
+                  : "bg-purple-500/15 text-purple-300 border border-purple-400/35 hover:bg-purple-500/25"
+              }`}
+              title="SuperAdmin Players & Teams Master Management"
+            >
+              Management
+            </button>
+          )}
         </div>
       )}
 
+      {/* --- SUB-SECTION 02E: ACTIVE SCORING SUB-VIEWS --- */}
       {step === "tournaments" && (
         <TournamentHubView
+          key={`trn_hub_${syncVersion}`}
           selectedTournamentId={selectedTournamentId}
           onSelectTournament={(id) => setSelectedTournamentId(id)}
           onTournamentScopeChange={(active) => setInsideDetailScope(active)}
@@ -176,17 +411,46 @@ function ScoringAdminWorkspace() {
 
       {step === "teams" && (
         <TournamentTeamsView
+          key={`trn_teams_${syncVersion}`}
           tournamentId={selectedTournamentId}
           initialTeamId={selectedTeamId}
           initialTab="overview"
           onBackToTournaments={backToMainList}
           onScopeChange={(active) => setInsideDetailScope(active)}
           onProceedToMatches={openFixtures}
+          onOpenPlayerProfile={(pid) => openPlayerProfileView(pid, "teams")}
+        />
+      )}
+
+      {step === "master_management" && isSuperAdmin && (
+        <SuperAdminMasterManagementView
+          key={`trn_mgmt_${syncVersion}`}
+          onBack={() => {
+            setInsideDetailScope(false);
+            setStep("tournaments");
+          }}
+          onOpenPlayerProfile={(pid) =>
+            openPlayerProfileView(pid, "master_management")
+          }
+        />
+      )}
+
+      {step === "player_profile" && (
+        <PlayerProfileView
+          key={`trn_profile_${selectedProfilePlayerId}_${syncVersion}`}
+          playerId={selectedProfilePlayerId}
+          onBack={() => {
+            const target = profileReturnStep || "teams";
+            setInsideDetailScope(target === "teams");
+            setStep(target);
+          }}
+          onOpenMatch={(mtId) => openScoring(mtId)}
         />
       )}
 
       {step === "matches" && (
         <FixtureAndTossView
+          key={`trn_matches_${syncVersion}`}
           tournamentId={selectedTournamentId}
           onBackToTournaments={backToMainList}
           onOpenTeamOverview={openTeamOverviewDirect}
@@ -196,6 +460,7 @@ function ScoringAdminWorkspace() {
 
       {step === "scoring" && (
         <MatchScoringView
+          key={`trn_scoring_${syncVersion}`}
           matchId={selectedMatchId}
           onBackToFixtures={() => {
             setInsideDetailScope(false);
@@ -230,6 +495,7 @@ function ScoringAdminWorkspace() {
           </div>
 
           <PublicAndYoutubeLiveView
+            key={`trn_live_${syncVersion}`}
             matchId={activeLiveMatchId}
             initialMode={step === "live_youtube" ? "youtube" : "public"}
           />
@@ -238,7 +504,7 @@ function ScoringAdminWorkspace() {
     </div>
   );
 }
-// === SECTION 02: SCORING ADMIN SUB-VIEW WORKSPACE (WITH PUBLIC LIVE, YOUTUBE LINE & BACKUP) END ===
+// === SECTION 02: SCORING ADMIN SUB-VIEW WORKSPACE END ===
 
 // === SECTION 03: STANDALONE PUBLIC & OBS YOUTUBE ROUTES START ===
 function PublicLiveScoreboardRoute() {
@@ -263,6 +529,7 @@ function YoutubeLineStandaloneRoute() {
 }
 // === SECTION 03: STANDALONE PUBLIC & OBS YOUTUBE ROUTES END ===
 
+// === SECTION 04: APP ROUTER & NOTIFICATION LIFECYCLE START ===
 export default function App() {
   useEffect(() => {
     // ॲप सुरू झाल्यावर नोटिफिकेशन परवानगीसाठी विचारणे
@@ -295,8 +562,8 @@ export default function App() {
           <Route path="list/:slug" element={<PublicList />} />
           <Route path="/gallery" element={<Gallery />} />
           <Route path="admin/login" element={<Login />} />
-             <Route path="/live-score" element={<PublicLiveScoreboardRoute />} />
-        <Route path="/live-score/:tournamentId" element={<PublicLiveScoreboardRoute />} />
+          <Route path="/live-score" element={<PublicLiveScoreboardRoute />} />
+          <Route path="/live-score/:tournamentId" element={<PublicLiveScoreboardRoute />} />
         </Route>
 
         {/* Protected Admin Routes */}
@@ -317,3 +584,4 @@ export default function App() {
     </HashRouter>
   );
 }
+// === SECTION 04: APP ROUTER & NOTIFICATION LIFECYCLE END ===

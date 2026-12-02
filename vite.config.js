@@ -39,16 +39,17 @@ export default defineConfig({
             sizes: '512x512',
             type: 'image/png',
             purpose: 'maskable'
-          }        
-
+          }
         ]
       },
-          workbox: {
+      workbox: {
+        // 2 MB च्या वरच्या मुख्य JS बंडलसाठी 5 MiB पर्यंत कॅश मर्यादा वाढवली
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         // क्लिअर कॅश आणि सतत रिफ्रेश रोखण्यासाठी
         cleanupOutdatedCaches: true,
         skipWaiting: false,
         clientsClaim: false,
-      } 
+      }
     })
   ],
   base: '/jbsc/',

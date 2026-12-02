@@ -1259,3 +1259,91 @@ export function computeTournamentStats(tournamentId, matches, players) {
   return { topBatters, topBowlers };
 }
 // === SECTION 09: TOURNAMENT PLAYER STATS END ===
+// === SECTION 10: CLUB REUSE SEARCH & CLOUD BUNDLE HYDRATION START ===
+export function searchReusableTeams({
+  club = "",
+  query = "",
+  excludeTeamIds = []
+} = {}) {
+  const cleanClub = String(club || "").trim().toLowerCase();
+  const cleanQuery = String(query || "").trim().toLowerCase();
+  const excluded = new Set(Array.isArray(excludeTeamIds) ? excludeTeamIds : []);
+
+  return getTeams().filter((tm) => {
+    if (!tm || excluded.has(tm.id)) return false;
+    const tmClub = String(tm.club || "").trim().toLowerCase();
+    const clubMatch = !cleanClub || !tmClub || tmClub === cleanClub;
+    if (!clubMatch) return false;
+
+    if (!cleanQuery) return true;
+    const hay = `${tm.name || ""} ${tm.shortName || ""} ${tm.teamCode || ""} ${
+      tm.place || ""
+    } ${tm.club || ""}`.toLowerCase();
+    return hay.includes(cleanQuery);
+  });
+}
+
+export function searchReusablePlayers({
+  club = "",
+  query = "",
+  excludePlayerIds = []
+} = {}) {
+  const cleanClub = String(club || "").trim().toLowerCase();
+  const cleanQuery = String(query || "").trim().toLowerCase();
+  const excluded = new Set(
+    Array.isArray(excludePlayerIds) ? excludePlayerIds : []
+  );
+
+  return getPlayers().filter((pl) => {
+    if (!pl || excluded.has(pl.id)) return false;
+    const plClub = String(pl.club || "").trim().toLowerCase();
+    const clubMatch = !cleanClub || !plClub || plClub === cleanClub;
+    if (!clubMatch) return false;
+
+    if (!cleanQuery) return true;
+    const hay = `${pl.name || ""} ${pl.playerCode || ""} ${pl.mobile || ""} ${
+      pl.role || ""
+    }`.toLowerCase();
+    return hay.includes(cleanQuery);
+  });
+}
+
+export function applyCloudBundleToLocal({
+  tournaments = [],
+  teams = [],
+  players = []
+} = {}) {
+  const mergeList = (localArr = [], incomingArr = []) => {
+    const map = new Map();
+    localArr.forEach((item) => {
+      if (item && item.id) map.set(item.id, item);
+    });
+    incomingArr.forEach((item) => {
+      if (item && item.id) {
+        const prev = map.get(item.id);
+        map.set(item.id, { ...prev, ...item });
+      }
+    });
+    return Array.from(map.values());
+  };
+
+  if (Array.isArray(tournaments) && tournaments.length > 0) {
+    writeList(
+      STORAGE_KEYS.TOURNAMENTS,
+      mergeList(getTournaments(), tournaments)
+    );
+  }
+  if (Array.isArray(teams) && teams.length > 0) {
+    writeList(STORAGE_KEYS.TEAMS, mergeList(getTeams(), teams));
+  }
+  if (Array.isArray(players) && players.length > 0) {
+    writeList(STORAGE_KEYS.PLAYERS, mergeList(getPlayers(), players));
+  }
+
+  return {
+    tournaments: getTournaments(),
+    teams: getTeams(),
+    players: getPlayers()
+  };
+}
+// === SECTION 10: CLUB REUSE SEARCH & CLOUD BUNDLE HYDRATION END ===
