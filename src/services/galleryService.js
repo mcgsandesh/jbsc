@@ -2,7 +2,7 @@
 import { db } from "../config/firebase";
 import { collection, getDocs, query, orderBy } from "firebase/firestore";
 
-// 'gallery' किंवा 'gallary' दोन्ही स्पेलिंग्स ऑटो-डिटेक्ट करेल
+// 'gallery' किंवा 'gallary' दोन्ही स्पेलिंग्स आपोआप वाचेल
 const localImages = import.meta.glob(
   [
     "/src/assets/gallery/**/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}",
@@ -11,15 +11,19 @@ const localImages = import.meta.glob(
   { eager: true }
 );
 
+// फाईल नावातील नंबर काढणे (उदा. "1.jpg" -> 1, "photo_12.png" -> 12)
+const extractFileNumber = (filename) => {
+  const match = filename.match(/\d+/);
+  return match ? parseInt(match[0], 10) : 999999;
+};
+
 const loadAutoLocalGallery = () => {
-  const items = [];
-  let index = 1;
+  const rawList = [];
 
   for (const path in localImages) {
     const mod = localImages[path];
     const mediaUrl = mod?.default || mod;
 
-    // पाथ स्प्लिट करून वर्ष व इव्हेंट नाव काढणे
     const parts = path.split("/");
     const filename = parts.pop();
     const folderOrYear = parts.pop();
@@ -37,18 +41,30 @@ const loadAutoLocalGallery = () => {
       category = "BOXT20 क्रिकेट";
     }
 
-    items.push({
-      id: `local-${index++}`,
+    rawList.push({
       year: String(year),
       eventName: eventName,
       category: category,
       type: "photo",
       mediaUrl: mediaUrl,
-      caption: `${eventName} ${year} (${filename})`
+      filename: filename,
+      fileNumber: extractFileNumber(filename),
+      caption: `${eventName} ${year}`
     });
   }
 
-  return items;
+  // १, २, ३, ४... या नैसर्गिक संख्यात्मक क्रमाने सॉर्ट करणे
+  rawList.sort((a, b) => {
+    if (a.year !== b.year) {
+      return Number(b.year) - Number(a.year); // आधी नवीन वर्ष
+    }
+    return a.fileNumber - b.fileNumber; // १, २, ३, ४... चढता क्रम
+  });
+
+  return rawList.map((item, idx) => ({
+    id: `local-${item.year}-${item.fileNumber}-${idx}`,
+    ...item
+  }));
 };
 
 export const getGalleryItems = async () => {

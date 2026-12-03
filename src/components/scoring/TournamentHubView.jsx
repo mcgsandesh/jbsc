@@ -29,6 +29,8 @@ import {
   computeGroupPointsTable,
   formatOversFromBalls
 } from "../../services/scoringLocalEngine";
+import { readClubsCache, normalizeClubId } from "../../services/clubAccessService";
+import { pushClubBundleToFirebase } from "../../services/scoringCloudSync";
 import { uploadToImgbb } from "../../services/imageUploadService";
 import { showSuccess, showError } from "../../utils/alert";
 import { db } from "../../config/firebase";
@@ -108,11 +110,13 @@ export default function TournamentHubView({
 }) {
   // === SECTION 02: COMPONENT STATE START ===
   const [tournaments, setTournaments] = useState([]);
+  const [clubs, setClubs] = useState(() => readClubsCache());
   const [teams, setTeams] = useState([]);
   const [players, setPlayers] = useState([]);
   const [matches, setMatches] = useState([]);
   const [savedAwardsDoc, setSavedAwardsDoc] = useState(null);
   const [endTournamentModalOpen, setEndTournamentModalOpen] = useState(false);
+  const [pendingDeleteTournamentId, setPendingDeleteTournamentId] = useState("");
 
   const [groupManageModalOpen, setGroupManageModalOpen] = useState(false);
 
@@ -129,6 +133,7 @@ export default function TournamentHubView({
   const [editingId, setEditingId] = useState(null);
   const [name, setName] = useState("");
   const [club, setClub] = useState("JBSC");
+  const [clubIdInput, setClubIdInput] = useState("");
   const [season, setSeason] = useState("2026");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -146,13 +151,42 @@ export default function TournamentHubView({
   // === SECTION 02: COMPONENT STATE END ===
 
   // === SECTION 03: DATA LOAD & DERIVED STATE START ===
+  const syncTournamentBundleToCloud = async (targetClubId, nextTournaments) => {
+    const cleanCid = normalizeClubId(targetClubId || "", "");
+    console.log("[LOG][TournamentHubView] syncTournamentBundleToCloud:", {
+      targetClubId,
+      cleanCid,
+      hasDb: Boolean(db),
+      tournamentsCount: Array.isArray(nextTournaments) ? nextTournaments.length : 0
+    });
+    if (!db || !cleanCid) return;
+    try {
+      const res = await pushClubBundleToFirebase(db, cleanCid, {
+        tournaments: nextTournaments
+      });
+      console.log("[LOG][TournamentHubView] pushClubBundleToFirebase result:", res);
+    } catch (err) {
+      console.warn("[TOURNAMENT_BUNDLE_SYNC]", err?.message || err);
+    }
+  };
+
   const refreshAll = () => {
     const trnList = getTournaments();
+    const clubList = readClubsCache();
     const tmList = getTeams();
     const plList = getPlayers();
     const mtList = getMatches();
 
+    console.log("[LOG][TournamentHubView] refreshAll:", {
+      tournamentsCount: trnList.length,
+      clubsCount: clubList.length,
+      teamsCount: tmList.length,
+      playersCount: plList.length,
+      matchesCount: mtList.length
+    });
+
     setTournaments(trnList);
+    setClubs(clubList);
     setTeams(tmList);
     setPlayers(plList);
     setMatches(mtList);
@@ -214,9 +248,17 @@ export default function TournamentHubView({
 
   const tournamentTeams = useMemo(() => {
     if (!activeTournament) return [];
-    return (activeTournament.tournamentTeamIds || [])
+    const list = (activeTournament.tournamentTeamIds || [])
       .map((id) => teamMap[id])
       .filter(Boolean);
+    console.log("[LOG][TournamentHubView] tournamentTeams:", {
+      tournamentId: activeTournament.id,
+      club: activeTournament.club,
+      clubId: activeTournament.clubId,
+      rawIds: activeTournament.tournamentTeamIds || [],
+      resolvedCount: list.length
+    });
+    return list;
   }, [activeTournament, teamMap]);
 
   const tournamentMatches = useMemo(() => {
@@ -250,9 +292,12 @@ export default function TournamentHubView({
 
   // === SECTION 04: FORM, END-TOURNAMENT & TOURNAMENT HANDLERS START ===
   const resetForm = () => {
+    const cachedClubs = readClubsCache();
+    const firstClub = cachedClubs[0] || null;
     setEditingId(null);
     setName("");
-    setClub("JBSC");
+    setClub(firstClub?.name || firstClub?.id || "JBSC");
+    setClubIdInput(firstClub?.id || "");
     setSeason("2026");
     setStartDate("");
     setEndDate("");
@@ -273,7 +318,8 @@ export default function TournamentHubView({
   const openEditSubView = (trn) => {
     setEditingId(trn.id);
     setName(trn.name || "");
-    setClub(trn.club || "JBSC");
+    setClub(trn.club || trn.clubId || "JBSC");
+    setClubIdInput(trn.clubId || trn.club || "");
     setSeason(trn.season || "2026");
     setStartDate(trn.startDate || "");
     setEndDate(trn.endDate || "");
@@ -343,19 +389,52 @@ export default function TournamentHubView({
     }
   };
 
-  const handleSaveTournament = (e) => {
+  const resolveSelectedClubPair = () => {
+    const rawCid = String(clubIdInput || "").trim();
+    const rawClub = String(club || "").trim();
+    const matchedClubObj = (clubs || []).find((c) => {
+      const cId = String(c?.id || "").trim().toLowerCase();
+      const cName = String(c?.name || "").trim().toLowerCase();
+      const cShort = String(c?.shortName || "").trim().toLowerCase();
+      return (
+        (rawCid && (cId === rawCid.toLowerCase() || cName === rawCid.toLowerCase() || cShort === rawCid.toLowerCase())) ||
+        (rawClub && (cId === rawClub.toLowerCase() || cName === rawClub.toLowerCase() || cShort === rawClub.toLowerCase()))
+      );
+    });
+
+    const resolvedClubId = normalizeClubId(
+      matchedClubObj?.id || rawCid || rawClub || "JBSC",
+      "JBSC"
+    );
+    const resolvedClubName = String(
+      matchedClubObj?.name || rawClub || resolvedClubId
+    ).trim();
+
+    return { resolvedClubId, resolvedClubName };
+  };
+
+  const handleSaveTournament = async (e) => {
     e.preventDefault();
     if (!name.trim()) {
       showError("नाव आवश्यक आहे", "कृपया स्पर्धेचे नाव लिहा.");
       return;
     }
 
+    const { resolvedClubId, resolvedClubName } = resolveSelectedClubPair();
     const finalGroups =
       mode === "league"
         ? selectedGroups.length > 0
           ? selectedGroups
           : ["Group A", "Group B"]
         : [];
+
+    console.log("[LOG][TournamentHubView] handleSaveTournament start:", {
+      editingId,
+      name: name.trim(),
+      resolvedClubId,
+      resolvedClubName,
+      finalGroups
+    });
 
     if (editingId) {
       const existing = tournaments.find((t) => t.id === editingId);
@@ -366,7 +445,8 @@ export default function TournamentHubView({
 
       const updated = updateTournament(editingId, {
         name: name.trim(),
-        club: club.trim() || "JBSC",
+        club: resolvedClubName,
+        clubId: resolvedClubId,
         season: season.trim() || "2026",
         startDate,
         endDate,
@@ -376,8 +456,10 @@ export default function TournamentHubView({
         groups: finalGroups,
         groupTeams: nextGroupTeams
       });
+      console.log("[LOG][TournamentHubView] updated tournament:", updated);
 
       refreshAll();
+      await syncTournamentBundleToCloud(resolvedClubId, getTournaments());
       setViewMode(updated ? "tournament_detail" : "list");
       setDetailTab("home");
       resetForm();
@@ -385,7 +467,8 @@ export default function TournamentHubView({
     } else {
       const created = createTournament({
         name: name.trim(),
-        club: club.trim() || "JBSC",
+        club: resolvedClubName,
+        clubId: resolvedClubId,
         season: season.trim() || "2026",
         startDate,
         endDate,
@@ -394,8 +477,10 @@ export default function TournamentHubView({
         format,
         groups: finalGroups
       });
+      console.log("[LOG][TournamentHubView] created tournament:", created);
 
       refreshAll();
+      await syncTournamentBundleToCloud(resolvedClubId, getTournaments());
       if (created) {
         setActiveTournamentId(created.id);
         if (onSelectTournament) onSelectTournament(created.id);
@@ -449,6 +534,10 @@ export default function TournamentHubView({
         },
         bundle
       );
+      await syncTournamentBundleToCloud(
+        activeTournament.clubId || activeTournament.club,
+        getTournaments()
+      );
     }
 
     setSavedAwardsDoc((prev) => ({
@@ -471,6 +560,13 @@ export default function TournamentHubView({
   };
 
   const handleDeleteTournament = (trn) => {
+    if (!trn?.id) return;
+    setPendingDeleteTournamentId(trn.id);
+  };
+
+  const confirmDeleteTournamentNow = async (trn) => {
+    if (!trn?.id) return;
+    const targetCid = trn.clubId || trn.club;
     deleteTournament(trn.id);
     if (activeTournamentId === trn.id) {
       setActiveTournamentId("");
@@ -480,10 +576,11 @@ export default function TournamentHubView({
       onSelectTournament("");
     }
     refreshAll();
+    await syncTournamentBundleToCloud(targetCid, getTournaments());
     showSuccess("डिलीट झाले", `"${trn.name}" स्पर्धा काढून टाकली आहे.`);
   };
 
-  const handleCreatePointGroup = () => {
+  const handleCreatePointGroup = async () => {
     if (!activeTournament || !newPointGroupName.trim()) {
       showError("ग्रुप नाव आवश्यक", "कृपया नवीन ग्रुप नाव लिहा (उदा. Group C).");
       return;
@@ -493,10 +590,14 @@ export default function TournamentHubView({
     setNewPointGroupName("");
     setSelectedPointGroup(clean);
     refreshAll();
+    await syncTournamentBundleToCloud(
+      activeTournament.clubId || activeTournament.club,
+      getTournaments()
+    );
     showSuccess("ग्रुप तयार", `"${clean}" ग्रुप तयार केला आहे.`);
   };
 
-  const handleAddTeamInPointGroup = () => {
+  const handleAddTeamInPointGroup = async () => {
     if (!activeTournament || !selectedPointGroup || !teamToAddInPointGroup) {
       showError("निवड अपूर्ण", "कृपया ग्रुप आणि संघ निवडा.");
       return;
@@ -508,13 +609,21 @@ export default function TournamentHubView({
     );
     setTeamToAddInPointGroup("");
     refreshAll();
+    await syncTournamentBundleToCloud(
+      activeTournament.clubId || activeTournament.club,
+      getTournaments()
+    );
     showSuccess("संघ जोडला", `${selectedPointGroup} मध्ये संघ जोडला.`);
   };
 
-  const handleRemoveTeamFromPointGroup = (tid) => {
+  const handleRemoveTeamFromPointGroup = async (tid) => {
     if (!activeTournament || !selectedPointGroup) return;
     removeTeamFromTournament(activeTournament.id, tid, selectedPointGroup);
     refreshAll();
+    await syncTournamentBundleToCloud(
+      activeTournament.clubId || activeTournament.club,
+      getTournaments()
+    );
     showSuccess("संघ काढला", `${selectedPointGroup} मधून संघ काढला.`);
   };
   // === SECTION 04: FORM, END-TOURNAMENT & TOURNAMENT HANDLERS END ===
@@ -568,11 +677,57 @@ export default function TournamentHubView({
               </label>
               <input
                 type="text"
+                list="tournament-hub-clubs-list"
                 value={club}
-                onChange={(e) => setClub(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setClub(val);
+                  const matched = (clubs || []).find(
+                    (c) =>
+                      String(c?.name || "").toLowerCase() === val.trim().toLowerCase() ||
+                      String(c?.id || "").toLowerCase() === val.trim().toLowerCase()
+                  );
+                  if (matched?.id) setClubIdInput(matched.id);
+                }}
                 placeholder="उदा. JBSC"
                 className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white"
               />
+              <datalist id="tournament-hub-clubs-list">
+                {(clubs || []).map((c) => (
+                  <option key={c.id || c.name} value={c.name || c.id}>
+                    {c.id || ""}
+                  </option>
+                ))}
+              </datalist>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-300 mb-1">
+                Club ID (उदा. JBSC-C101)
+              </label>
+              <input
+                type="text"
+                list="tournament-hub-clubids-list"
+                value={clubIdInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setClubIdInput(val);
+                  const matched = (clubs || []).find(
+                    (c) =>
+                      String(c?.id || "").toLowerCase() === val.trim().toLowerCase()
+                  );
+                  if (matched?.name && !club.trim()) setClub(matched.name);
+                }}
+                placeholder="उदा. JBSC-C101"
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs sm:text-sm font-mono text-amber-300"
+              />
+              <datalist id="tournament-hub-clubids-list">
+                {(clubs || []).map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name || ""}
+                  </option>
+                ))}
+              </datalist>
             </div>
 
             <div>
@@ -918,7 +1073,7 @@ export default function TournamentHubView({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30">
-                      {activeTournament.club} • Season {activeTournament.season}
+                      {activeTournament.clubId || activeTournament.club} • Season {activeTournament.season}
                     </span>
                     <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-200">
                       {activeTournament.format === MATCH_FORMATS.TEST
@@ -1587,6 +1742,10 @@ export default function TournamentHubView({
   // === SECTION 06: SUB-VIEW TOURNAMENT DETAIL (HOME | TEAMS | MATCHES | POINTS | STATISTICS) END ===
 
   // === SECTION 07: MAIN TOURNAMENT LIST VIEW START ===
+  const pendingDeleteTournamentObj = pendingDeleteTournamentId
+    ? tournaments.find((t) => t.id === pendingDeleteTournamentId) || null
+    : null;
+
   return (
     <div className="space-y-3.5 text-white">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-900 p-4 rounded-2xl border border-slate-800">
@@ -1649,7 +1808,7 @@ export default function TournamentHubView({
                   <div className="p-4 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
-                        {trn.club || "JBSC"} • {trn.season || "2026"}
+                        {trn.clubId || trn.club || "JBSC"} • {trn.season || "2026"}
                       </span>
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-200">
                         {trn.format === MATCH_FORMATS.TEST ? "Test" : "One Day"}
@@ -1729,6 +1888,42 @@ export default function TournamentHubView({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {pendingDeleteTournamentObj && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-sm p-4 space-y-3 text-xs text-white">
+            <div className="font-black text-sm text-rose-300">
+              स्पर्धा डिलीट करायची का? (Yes / No)
+            </div>
+            <div className="text-slate-300 leading-relaxed">
+              <strong className="text-white">
+                {pendingDeleteTournamentObj.name}
+              </strong>{" "}
+              ही स्पर्धा आणि तिचा डेटा काढून टाकायचा आहे का?
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteTournamentId("")}
+                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-black cursor-pointer"
+              >
+                No
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const trnToDel = pendingDeleteTournamentObj;
+                  setPendingDeleteTournamentId("");
+                  confirmDeleteTournamentNow(trnToDel);
+                }}
+                className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black cursor-pointer"
+              >
+                Yes, Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

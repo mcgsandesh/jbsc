@@ -1,30 +1,36 @@
 // src/modules/admin/Users.jsx
 import React, { useState, useEffect, useMemo } from "react";
-import { 
-  Users as UsersIcon, 
-  UserPlus, 
-  ShieldCheck, 
-  Search, 
-  Edit3, 
-  Trash2, 
-  CheckCircle2, 
-  XCircle, 
-  RefreshCw, 
+import {
+  Users as UsersIcon,
+  UserPlus,
+  ShieldCheck,
+  Search,
+  Edit3,
+  Trash2,
+  CheckCircle2,
+  XCircle,
+  RefreshCw,
   AlertCircle,
   X,
-  Lock,
   Mail,
   User,
-  Phone,
-  CalendarDays,
-  Layers
+  Phone
 } from "lucide-react";
-import { getAllAdmins, saveAdminUser, toggleAdminStatus, deleteAdminUser } from "../../services/userService";
+import {
+  getAllAdmins,
+  saveAdminUser,
+  toggleAdminStatus,
+  deleteAdminUser
+} from "../../services/userService";
 import { getAllEvents } from "../../services/eventService";
+import { getTournaments } from "../../services/scoringLocalEngine";
+import { readClubsCache } from "../../services/clubAccessService";
 import { USER_ROLES } from "../../config/constants";
 import { useAuth } from "../../context/AuthContext";
 import { showSuccess, showError, showConfirm } from "../../utils/alert";
 
+// #region SECTION 01: COMPONENT STATE & DATA FETCHING
+// === SECTION 01: COMPONENT STATE & DATA FETCHING START ===
 export default function Users() {
   const auth = useAuth() || {};
   const isSuperAdmin = auth.isSuperAdmin || false;
@@ -32,6 +38,8 @@ export default function Users() {
 
   const [users, setUsers] = useState([]);
   const [events, setEvents] = useState([]);
+  const [tournaments, setTournaments] = useState([]);
+  const [clubs, setClubs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -42,17 +50,19 @@ export default function Users() {
   const [isEditing, setIsEditing] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  // Form State
+  // Form State (कोणताही हार्डकोड केलेला क्लब नाही; DB/कॅशमध्ये असेल तोच वापरला जातो)
   const [formData, setFormData] = useState({
     name: "",
     email: "",
     mobile: "",
     role: USER_ROLES.VOLUNTEER || "volunteer",
     active: true,
-    assignedEvents: []
+    assignedEvents: [],
+    clubId: "",
+    assignedTournaments: []
   });
 
-  // १. युजर्स आणि इव्हेंट्स डेटा लोड करणे
+  // युजर्स, इव्हेंट्स, क्लब्स आणि टूर्नामेंट्स डेटा लोड करणे
   const fetchData = async (showLoader = true) => {
     if (showLoader) setLoading(true);
     else setRefreshing(true);
@@ -64,6 +74,8 @@ export default function Users() {
       ]);
       setUsers(allUsers || []);
       setEvents(allEvents || []);
+      setTournaments(getTournaments() || []);
+      setClubs(readClubsCache() || []);
     } catch (err) {
       console.error(err);
       showError("त्रुटी", "युजर्स किंवा इव्हेंट्स डेटा लोड करता आला नाही.");
@@ -76,8 +88,12 @@ export default function Users() {
   useEffect(() => {
     fetchData(true);
   }, []);
+  // === SECTION 01: COMPONENT STATE & DATA FETCHING END ===
+  // #endregion
 
-  // २. स्टॅट्स कॅल्क्युलेशन (Summary Cards)
+  // #region SECTION 02: STATS, MODAL & FORM HANDLERS
+  // === SECTION 02: STATS, MODAL & FORM HANDLERS START ===
+  // स्टॅट्स कॅल्क्युलेशन (Summary Cards)
   const stats = useMemo(() => {
     let activeCount = 0;
     let superAdminCount = 0;
@@ -95,8 +111,14 @@ export default function Users() {
     };
   }, [users]);
 
-  // ३. मोडल उघडणे (Add किंवा Edit साठी)
+  // मोडल उघडणे (Add किंवा Edit साठी; नवीन जोडताना DB/कॅशमधील पहिला क्लब असल्यास तो, अन्यथा रिकामे)
   const handleOpenModal = (userToEdit = null) => {
+    const latestClubs = readClubsCache() || [];
+    setClubs(latestClubs);
+    setTournaments(getTournaments() || []);
+
+    const defaultClubFromDb = latestClubs[0]?.id || latestClubs[0]?.name || "";
+
     if (userToEdit) {
       setIsEditing(true);
       setFormData({
@@ -105,7 +127,9 @@ export default function Users() {
         mobile: userToEdit.mobile || "",
         role: userToEdit.role || USER_ROLES.VOLUNTEER || "volunteer",
         active: userToEdit.active !== undefined ? userToEdit.active : true,
-        assignedEvents: userToEdit.assignedEvents || []
+        assignedEvents: userToEdit.assignedEvents || [],
+        clubId: userToEdit.clubId || "",
+        assignedTournaments: userToEdit.assignedTournaments || []
       });
     } else {
       setIsEditing(false);
@@ -115,13 +139,15 @@ export default function Users() {
         mobile: "",
         role: USER_ROLES.VOLUNTEER || "volunteer",
         active: true,
-        assignedEvents: []
+        assignedEvents: [],
+        clubId: defaultClubFromDb,
+        assignedTournaments: []
       });
     }
     setIsModalOpen(true);
   };
 
-  // ४. इव्हेंट असाइनमेंट टॉगल
+  // इव्हेंट असाइनमेंट टॉगल
   const handleEventToggle = (eventId) => {
     setFormData((prev) => {
       const current = [...prev.assignedEvents];
@@ -135,11 +161,36 @@ export default function Users() {
     });
   };
 
-  // ५. फॉर्म सबमिट (Save / Update)
+  // Scorer साठी Tournament असाइनमेंट टॉगल
+  const handleTournamentToggle = (trnId) => {
+    setFormData((prev) => {
+      const current = [...(prev.assignedTournaments || [])];
+      const exists = current.includes(trnId);
+      return {
+        ...prev,
+        assignedTournaments: exists
+          ? current.filter((id) => id !== trnId)
+          : [...current, trnId]
+      };
+    });
+  };
+
+  // फॉर्म सबमिट (Save / Update)
   const handleSaveUser = async (e) => {
     e.preventDefault();
     if (!formData.email.trim()) {
       showError("माहिती अपूर्ण", "ईमेल टाकणे अनिवार्य आहे.");
+      return;
+    }
+
+    const isSuper = formData.role === (USER_ROLES.SUPERADMIN || "superadmin");
+    const needsClub =
+      formData.role === (USER_ROLES.CLUB_ADMIN || "club_admin") ||
+      formData.role === (USER_ROLES.SCORER || "scorer");
+
+    const cleanClubId = String(formData.clubId || "").trim();
+    if (needsClub && !cleanClubId) {
+      showError("Club आवश्यक", "Club Admin किंवा Scorer साठी Club निवडणे आवश्यक आहे.");
       return;
     }
 
@@ -150,10 +201,18 @@ export default function Users() {
         mobile: formData.mobile.trim(),
         role: formData.role,
         active: formData.active,
-        assignedEvents: formData.role === (USER_ROLES.SUPERADMIN || "superadmin") ? [] : formData.assignedEvents
+        assignedEvents: isSuper ? [] : formData.assignedEvents,
+        clubId: needsClub ? cleanClubId : "",
+        assignedTournaments:
+          formData.role === (USER_ROLES.SCORER || "scorer")
+            ? formData.assignedTournaments || []
+            : []
       });
 
-      showSuccess("यशस्वी", `युजर माहिती यशस्वीरीत्या ${isEditing ? "अपडेट" : "जतन"} झाली.`);
+      showSuccess(
+        "यशस्वी",
+        `युजर माहिती यशस्वीरीत्या ${isEditing ? "अपडेट" : "जतन"} झाली.`
+      );
       setIsModalOpen(false);
       fetchData(false);
     } catch (err) {
@@ -164,7 +223,7 @@ export default function Users() {
     }
   };
 
-  // ६. स्टेटस टॉगल (Active / Inactive)
+  // स्टेटस टॉगल (Active / Inactive)
   const handleToggleStatus = async (user) => {
     if (user.email === currentUser?.email) {
       showError("अस्वीकृत", "तुम्ही स्वतःचे स्टेटस बदलू शकत नाही.");
@@ -174,7 +233,9 @@ export default function Users() {
     try {
       await toggleAdminStatus(user.email, user.active);
       setUsers((prev) =>
-        prev.map((u) => (u.email === user.email ? { ...u, active: !u.active } : u))
+        prev.map((u) =>
+          u.email === user.email ? { ...u, active: !u.active } : u
+        )
       );
       showSuccess("अपडेट", `${user.name || user.email} ची स्थिती बदलली.`);
     } catch (err) {
@@ -183,7 +244,7 @@ export default function Users() {
     }
   };
 
-  // ७. युजर डिलीट करणे
+  // युजर डिलीट करणे
   const handleDeleteUser = async (user) => {
     if (user.email === currentUser?.email) {
       showError("अस्वीकृत", "तुम्ही स्वतःचे खाते डिलीट करू शकत नाही.");
@@ -206,23 +267,40 @@ export default function Users() {
       }
     }
   };
+  // === SECTION 02: STATS, MODAL & FORM HANDLERS END ===
+  // #endregion
 
-  // ८. सर्च आणि फिल्टर
+  // #region SECTION 03: FILTERING & RENDER
+  // === SECTION 03: FILTERING & RENDER START ===
+  // सर्च आणि फिल्टर
   const filteredUsers = users.filter((u) => {
     const q = searchQuery.toLowerCase().trim();
     const name = String(u.name || "").toLowerCase();
     const email = String(u.email || "").toLowerCase();
     const mobile = String(u.mobile || "");
+    const club = String(u.clubId || "").toLowerCase();
 
-    const matchQuery = !q || name.includes(q) || email.includes(q) || mobile.includes(q);
+    const matchQuery =
+      !q ||
+      name.includes(q) ||
+      email.includes(q) ||
+      mobile.includes(q) ||
+      club.includes(q);
     const matchRole = roleFilter === "all" || u.role === roleFilter;
 
     return matchQuery && matchRole;
   });
 
+  // निवडलेल्या क्लबनुसार Tournaments फिल्टर करतो (डिफॉल्ट क्लब नाही; डेटातील मूल्यच वापरतो)
+  const clubFilteredTournaments = tournaments.filter((t) => {
+    const selected = String(formData.clubId || "").trim().toLowerCase();
+    if (!selected) return true;
+    const tClub = String(t.club || t.clubId || "").trim().toLowerCase();
+    return tClub === selected;
+  });
+
   return (
     <div className="w-full space-y-4 font-sans pb-12">
-      
       {/* 1. Header Box */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-3xl border border-slate-200/90 shadow-sm">
         <div className="flex items-center gap-3">
@@ -234,7 +312,7 @@ export default function Users() {
               युजर्स आणि परवानग्या (RBAC)
             </h1>
             <p className="text-xs text-slate-500 font-medium">
-              अधिकार नियंत्रण, रोल्स आणि इव्हेंट असाइनमेंट
+              अधिकार नियंत्रण, रोल्स, Club व इव्हेंट असाइनमेंट
             </p>
           </div>
         </div>
@@ -246,7 +324,11 @@ export default function Users() {
             className="p-2 sm:px-3 sm:py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5"
             title="रिफ्रेश करा"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin text-orange-600" : ""}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${
+                refreshing ? "animate-spin text-orange-600" : ""
+              }`}
+            />
             <span className="hidden sm:inline">रिफ्रेश</span>
           </button>
 
@@ -266,34 +348,52 @@ export default function Users() {
       <div className="grid grid-cols-3 gap-2 sm:gap-4">
         <div className="bg-white p-3 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">एकूण युजर्स</span>
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">
+              एकूण युजर्स
+            </span>
             <UsersIcon className="w-3.5 h-3.5 sm:w-5 sm:h-5 text-slate-500" />
           </div>
           <div className="mt-1 sm:mt-2">
-            <div className="text-lg sm:text-3xl font-black text-slate-900 leading-none">{stats.total}</div>
-            <div className="text-[10px] sm:text-xs font-semibold text-slate-400 mt-1">सिस्टम ॲडमिन्स</div>
+            <div className="text-lg sm:text-3xl font-black text-slate-900 leading-none">
+              {stats.total}
+            </div>
+            <div className="text-[10px] sm:text-xs font-semibold text-slate-400 mt-1">
+              सिस्टम ॲडमिन्स
+            </div>
           </div>
         </div>
 
         <div className="bg-white p-3 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">सक्रिय युजर्स</span>
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">
+              सक्रिय युजर्स
+            </span>
             <CheckCircle2 className="w-3.5 h-3.5 sm:w-5 sm:h-5 text-emerald-600" />
           </div>
           <div className="mt-1 sm:mt-2">
-            <div className="text-lg sm:text-3xl font-black text-emerald-600 leading-none">{stats.active}</div>
-            <div className="text-[10px] sm:text-xs font-semibold text-slate-400 mt-1">Active Accounts</div>
+            <div className="text-lg sm:text-3xl font-black text-emerald-600 leading-none">
+              {stats.active}
+            </div>
+            <div className="text-[10px] sm:text-xs font-semibold text-slate-400 mt-1">
+              Active Accounts
+            </div>
           </div>
         </div>
 
         <div className="bg-white p-3 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-sm flex flex-col justify-between">
           <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">सुपरॲडमिन</span>
+            <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider">
+              सुपरॲडमिन
+            </span>
             <ShieldCheck className="w-3.5 h-3.5 sm:w-5 sm:h-5 text-orange-600" />
           </div>
           <div className="mt-1 sm:mt-2">
-            <div className="text-lg sm:text-3xl font-black text-orange-600 leading-none">{stats.superAdmins}</div>
-            <div className="text-[10px] sm:text-xs font-semibold text-slate-400 mt-1">पूर्ण अधिकार</div>
+            <div className="text-lg sm:text-3xl font-black text-orange-600 leading-none">
+              {stats.superAdmins}
+            </div>
+            <div className="text-[10px] sm:text-xs font-semibold text-slate-400 mt-1">
+              पूर्ण अधिकार
+            </div>
           </div>
         </div>
       </div>
@@ -304,7 +404,7 @@ export default function Users() {
           <Search className="w-4 h-4 text-slate-400 ml-1 shrink-0" />
           <input
             type="text"
-            placeholder="नाव, ईमेल किंवा मोबाईल शोधा..."
+            placeholder="नाव, ईमेल, मोबाईल किंवा Club शोधा..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full text-xs sm:text-sm font-medium focus:outline-none text-slate-800 placeholder-slate-400"
@@ -320,7 +420,15 @@ export default function Users() {
         </div>
 
         <div className="flex items-center gap-1.5 bg-white p-1 rounded-2xl border border-slate-200 shadow-sm overflow-x-auto no-scrollbar">
-          {["all", USER_ROLES.SUPERADMIN || "superadmin", USER_ROLES.FINANCE_ADMIN || "finance_admin", USER_ROLES.DESK_ADMIN || "desk_admin", USER_ROLES.VOLUNTEER || "volunteer"].map((r) => (
+          {[
+            "all",
+            USER_ROLES.SUPERADMIN || "superadmin",
+            USER_ROLES.CLUB_ADMIN || "club_admin",
+            USER_ROLES.SCORER || "scorer",
+            USER_ROLES.FINANCE_ADMIN || "finance_admin",
+            USER_ROLES.DESK_ADMIN || "desk_admin",
+            USER_ROLES.VOLUNTEER || "volunteer"
+          ].map((r) => (
             <button
               key={r}
               onClick={() => setRoleFilter(r)}
@@ -349,7 +457,7 @@ export default function Users() {
             कोणताही युजर सापडला नाही.
           </div>
         ) : (
-          filteredUsers.map((u, index) => {
+          filteredUsers.map((u) => {
             const isSelf = u.email === currentUser?.email;
             const isSuper = u.role === (USER_ROLES.SUPERADMIN || "superadmin");
 
@@ -358,14 +466,18 @@ export default function Users() {
                 key={u.id || u.email}
                 className="bg-white p-3 sm:p-4 rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-sm flex items-center justify-between gap-3 hover:border-orange-200 transition"
               >
-                {/* Left Side: Avatar, Name, Email, Role, Assigned Events */}
+                {/* Left Side: Avatar, Name, Email, Role, Club, Assigned Events */}
                 <div className="flex items-start gap-3 min-w-0 flex-1">
-                  <div className={`w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl flex items-center justify-center font-black text-xs sm:text-sm shrink-0 border ${
-                    isSuper 
-                      ? "bg-orange-50 text-orange-600 border-orange-100" 
-                      : "bg-slate-100 text-slate-700 border-slate-200"
-                  }`}>
-                    {u.name ? u.name.charAt(0).toUpperCase() : u.email.charAt(0).toUpperCase()}
+                  <div
+                    className={`w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl flex items-center justify-center font-black text-xs sm:text-sm shrink-0 border ${
+                      isSuper
+                        ? "bg-orange-50 text-orange-600 border-orange-100"
+                        : "bg-slate-100 text-slate-700 border-slate-200"
+                    }`}
+                  >
+                    {u.name
+                      ? u.name.charAt(0).toUpperCase()
+                      : u.email.charAt(0).toUpperCase()}
                   </div>
 
                   <div className="min-w-0 flex-1">
@@ -378,26 +490,44 @@ export default function Users() {
                           तुम्ही स्वतः
                         </span>
                       )}
-                      <span className={`text-[9px] sm:text-[10px] font-black uppercase px-2 py-0.5 rounded border ${
-                        isSuper
-                          ? "bg-purple-50 text-purple-700 border-purple-200"
-                          : u.role === (USER_ROLES.FINANCE_ADMIN || "finance_admin")
-                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                          : "bg-slate-100 text-slate-700 border-slate-200"
-                      }`}>
+                      <span
+                        className={`text-[9px] sm:text-[10px] font-black uppercase px-2 py-0.5 rounded border ${
+                          isSuper
+                            ? "bg-purple-50 text-purple-700 border-purple-200"
+                            : u.role === (USER_ROLES.CLUB_ADMIN || "club_admin")
+                            ? "bg-indigo-50 text-indigo-700 border-indigo-200"
+                            : u.role === (USER_ROLES.SCORER || "scorer")
+                            ? "bg-cyan-50 text-cyan-700 border-cyan-200"
+                            : u.role ===
+                              (USER_ROLES.FINANCE_ADMIN || "finance_admin")
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : "bg-slate-100 text-slate-700 border-slate-200"
+                        }`}
+                      >
                         {u.role ? u.role.replace("_", " ") : "Volunteer"}
                       </span>
+                      {u.clubId && (
+                        <span className="text-[9px] sm:text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.2 rounded">
+                          Club: {u.clubId}
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 truncate flex-wrap">
-                      <span className="font-medium text-slate-700">{u.email}</span>
-                      {u.mobile && <span className="text-slate-400">• {u.mobile}</span>}
+                      <span className="font-medium text-slate-700">
+                        {u.email}
+                      </span>
+                      {u.mobile && (
+                        <span className="text-slate-400">• {u.mobile}</span>
+                      )}
                     </div>
 
                     {/* Assigned Events Badge */}
                     {!isSuper && (
                       <div className="mt-1.5 flex items-center gap-1 flex-wrap">
-                        <span className="text-[10px] font-bold text-slate-400">इव्हेंट्स:</span>
+                        <span className="text-[10px] font-bold text-slate-400">
+                          इव्हेंट्स:
+                        </span>
                         {u.assignedEvents && u.assignedEvents.length > 0 ? (
                           u.assignedEvents.map((evId) => {
                             const evObj = events.find((e) => e.id === evId);
@@ -411,7 +541,9 @@ export default function Users() {
                             );
                           })
                         ) : (
-                          <span className="text-[10px] text-amber-600 font-bold">कोणताही इव्हेंट दिलेला नाही</span>
+                          <span className="text-[10px] text-amber-600 font-bold">
+                            कोणताही इव्हेंट दिलेला नाही
+                          </span>
                         )}
                       </div>
                     )}
@@ -420,7 +552,6 @@ export default function Users() {
 
                 {/* Right Side: Status Toggle, Edit, Delete */}
                 <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                  {/* Status Toggle Button */}
                   <button
                     disabled={!isSuperAdmin || isSelf}
                     onClick={() => handleToggleStatus(u)}
@@ -429,7 +560,9 @@ export default function Users() {
                         ? "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
                         : "bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200"
                     }`}
-                    title={isSelf ? "स्वतःचे स्टेटस बदलता येत नाही" : "स्टेटस बदला"}
+                    title={
+                      isSelf ? "स्वतःचे स्टेटस बदलता येत नाही" : "स्टेटस बदला"
+                    }
                   >
                     {u.active ? (
                       <>
@@ -444,7 +577,6 @@ export default function Users() {
                     )}
                   </button>
 
-                  {/* Edit Button */}
                   {isSuperAdmin && (
                     <button
                       onClick={() => handleOpenModal(u)}
@@ -455,7 +587,6 @@ export default function Users() {
                     </button>
                   )}
 
-                  {/* Delete Button */}
                   {isSuperAdmin && !isSelf && (
                     <button
                       onClick={() => handleDeleteUser(u)}
@@ -476,13 +607,13 @@ export default function Users() {
       {isModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white w-full max-w-lg rounded-3xl border border-slate-200 shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
-            
-            {/* Modal Header */}
             <div className="flex items-center justify-between p-4 border-b border-slate-100 bg-slate-50/50">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-orange-600" />
                 <h3 className="text-base font-black text-slate-900">
-                  {isEditing ? "युजर माहिती संपादित करा" : "नवीन ॲडमिन / व्हॉलंटियर जोडा"}
+                  {isEditing
+                    ? "युजर माहिती संपादित करा"
+                    : "नवीन ॲडमिन / व्हॉलंटियर जोडा"}
                 </h3>
               </div>
               <button
@@ -493,11 +624,14 @@ export default function Users() {
               </button>
             </div>
 
-            {/* Modal Form */}
-            <form onSubmit={handleSaveUser} className="p-4 sm:p-5 space-y-4 overflow-y-auto">
-              {/* Full Name */}
+            <form
+              onSubmit={handleSaveUser}
+              className="p-4 sm:p-5 space-y-4 overflow-y-auto"
+            >
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">पूर्ण नाव</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  पूर्ण नाव
+                </label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 bg-slate-50/50 focus-within:bg-white focus-within:border-orange-500">
                   <User className="w-4 h-4 text-slate-400 shrink-0" />
                   <input
@@ -505,66 +639,169 @@ export default function Users() {
                     required
                     placeholder="उदा. अमित कदम"
                     value={formData.name}
-                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                    onChange={(e) =>
+                      setFormData({ ...formData, name: e.target.value })
+                    }
                     className="w-full text-xs font-semibold focus:outline-none"
                   />
                 </div>
               </div>
 
-              {/* Email */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">ईमेल (लॉगिनसाठी)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  ईमेल (लॉगिनसाठी)
+                </label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 bg-slate-50/50 focus-within:bg-white focus-within:border-orange-500">
                   <Mail className="w-4 h-4 text-slate-400 shrink-0" />
                   <input
                     type="email"
                     required
                     disabled={isEditing}
-                    placeholder="admin@jbsc.org"
+                    placeholder="admin@club.org"
                     value={formData.email}
-                    onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                    className={`w-full text-xs font-semibold focus:outline-none ${isEditing ? "text-slate-400 cursor-not-allowed" : ""}`}
+                    onChange={(e) =>
+                      setFormData({ ...formData, email: e.target.value })
+                    }
+                    className={`w-full text-xs font-semibold focus:outline-none ${
+                      isEditing ? "text-slate-400 cursor-not-allowed" : ""
+                    }`}
                   />
                 </div>
-                {isEditing && <span className="text-[10px] text-slate-400 mt-0.5 block">ईमेल बदलता येत नाही.</span>}
+                {isEditing && (
+                  <span className="text-[10px] text-slate-400 mt-0.5 block">
+                    ईमेल बदलता येत नाही.
+                  </span>
+                )}
               </div>
 
-              {/* Mobile */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">मोबाईल नंबर (ऐच्छिक)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  मोबाईल नंबर (ऐच्छिक)
+                </label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-2 bg-slate-50/50 focus-within:bg-white focus-within:border-orange-500">
                   <Phone className="w-4 h-4 text-slate-400 shrink-0" />
                   <input
                     type="tel"
                     placeholder="98XXXXXXXX"
                     value={formData.mobile}
-                    onChange={(e) => setFormData({ ...formData, mobile: e.target.value })}
+                    onChange={(e) =>
+                      setFormData({ ...formData, mobile: e.target.value })
+                    }
                     className="w-full text-xs font-semibold focus:outline-none"
                   />
                 </div>
               </div>
 
-              {/* Role Selection */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">सिस्टम रोल (Role)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  सिस्टम रोल (Role)
+                </label>
                 <select
                   value={formData.role}
-                  onChange={(e) => setFormData({ ...formData, role: e.target.value })}
+                  onChange={(e) =>
+                    setFormData({ ...formData, role: e.target.value })
+                  }
                   className="w-full text-xs font-bold border border-slate-200 rounded-xl px-3 py-2 bg-slate-50/50 focus:bg-white focus:outline-none focus:border-orange-500"
                 >
-                  <option value={USER_ROLES.VOLUNTEER || "volunteer"}>Volunteer (फक्त नाव पाहणे व हजेरी)</option>
-                  <option value={USER_ROLES.DESK_ADMIN || "desk_admin"}>Desk Admin (नोंदणी पडताळणी व Paid मार्क)</option>
-                  <option value={USER_ROLES.FINANCE_ADMIN || "finance_admin"}>Finance Admin (पेमेंट आणि जमा-खर्च)</option>
-                  <option value={USER_ROLES.SUPERADMIN || "superadmin"}>Superadmin (सर्व अधिकार)</option>
+                  <option value={USER_ROLES.VOLUNTEER || "volunteer"}>
+                    Volunteer (फक्त नाव पाहणे व हजेरी)
+                  </option>
+                  <option value={USER_ROLES.DESK_ADMIN || "desk_admin"}>
+                    Desk Admin (नोंदणी पडताळणी व Paid मार्क)
+                  </option>
+                  <option value={USER_ROLES.FINANCE_ADMIN || "finance_admin"}>
+                    Finance Admin (पेमेंट आणि जमा-खर्च)
+                  </option>
+                  <option value={USER_ROLES.CLUB_ADMIN || "club_admin"}>
+                    Club Admin (Club मध्ये Tournaments, Teams, Matches व Players)
+                  </option>
+                  <option value={USER_ROLES.SCORER || "scorer"}>
+                    Scorer (नेमलेल्या Tournament मध्ये Matches व Scoring)
+                  </option>
+                  <option value={USER_ROLES.SUPERADMIN || "superadmin"}>
+                    Superadmin (सर्व अधिकार)
+                  </option>
                 </select>
               </div>
+
+              {/* Club Selection for Club Admin & Scorer */}
+              {(formData.role === (USER_ROLES.CLUB_ADMIN || "club_admin") ||
+                formData.role === (USER_ROLES.SCORER || "scorer")) && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    अधिकार असलेला Club *
+                  </label>
+                  <input
+                    type="text"
+                    list="users-club-list"
+                    value={formData.clubId}
+                    onChange={(e) =>
+                      setFormData({
+                        ...formData,
+                        clubId: e.target.value,
+                        assignedTournaments: []
+                      })
+                    }
+                    placeholder="Club ID किंवा नाव निवडा / टाका"
+                    className="w-full text-xs font-bold border border-slate-200 rounded-xl px-3 py-2 bg-slate-50/50 focus:bg-white focus:outline-none focus:border-orange-500"
+                  />
+                  <datalist id="users-club-list">
+                    {clubs.map((c) => (
+                      <option key={c.id || c.name} value={c.id || c.name}>
+                        {c.name || c.id}
+                      </option>
+                    ))}
+                  </datalist>
+                </div>
+              )}
+
+              {/* Assigned Tournaments for Scorer */}
+              {formData.role === (USER_ROLES.SCORER || "scorer") && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center justify-between">
+                    <span>Scorer साठी Tournaments (Assigned Tournaments)</span>
+                    <span className="text-[10px] text-slate-400 font-normal">
+                      पर्यायी (रिकामे ठेवल्यास Club मधील सर्व)
+                    </span>
+                  </label>
+                  <div className="space-y-1.5 max-h-32 overflow-y-auto border border-slate-200 rounded-2xl p-2.5 bg-slate-50/50">
+                    {clubFilteredTournaments.length > 0 ? (
+                      clubFilteredTournaments.map((trn) => {
+                        const isChecked = (
+                          formData.assignedTournaments || []
+                        ).includes(trn.id);
+                        return (
+                          <label
+                            key={trn.id}
+                            className="flex items-center gap-2 p-1.5 rounded-xl hover:bg-white transition cursor-pointer text-xs font-bold text-slate-700"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleTournamentToggle(trn.id)}
+                              className="rounded text-orange-600 focus:ring-orange-500 w-4 h-4 cursor-pointer"
+                            />
+                            <span>{trn.name || trn.id}</span>
+                          </label>
+                        );
+                      })
+                    ) : (
+                      <div className="text-[11px] text-slate-400 py-1">
+                        या Club साठी अद्याप Tournament नोंद नाही.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Event Assignments (Hidden if Superadmin) */}
               {formData.role !== (USER_ROLES.SUPERADMIN || "superadmin") && (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center justify-between">
                     <span>अधिकार असलेले इव्हेंट्स (Assigned Events)</span>
-                    <span className="text-[10px] text-slate-400 font-normal">किमान १ इव्हेंट निवडा</span>
+                    <span className="text-[10px] text-slate-400 font-normal">
+                      किमान १ इव्हेंट निवडा
+                    </span>
                   </label>
                   <div className="space-y-1.5 max-h-36 overflow-y-auto border border-slate-200 rounded-2xl p-2.5 bg-slate-50/50">
                     {events.map((ev) => {
@@ -591,12 +828,18 @@ export default function Users() {
               {/* Account Status Switch */}
               <div className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl border border-slate-200">
                 <div>
-                  <div className="text-xs font-bold text-slate-800">अकाउंट स्थिती</div>
-                  <div className="text-[10px] text-slate-500">युजरला सिस्टीममध्ये प्रवेश देण्याची अनुमती</div>
+                  <div className="text-xs font-bold text-slate-800">
+                    अकाउंट स्थिती
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    युजरला सिस्टीममध्ये प्रवेश देण्याची अनुमती
+                  </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setFormData({ ...formData, active: !formData.active })}
+                  onClick={() =>
+                    setFormData({ ...formData, active: !formData.active })
+                  }
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
                     formData.active
                       ? "bg-emerald-600 text-white border-emerald-600"
@@ -625,11 +868,11 @@ export default function Users() {
                 </button>
               </div>
             </form>
-
           </div>
         </div>
       )}
-
     </div>
   );
 }
+// === SECTION 03: FILTERING & RENDER END ===
+// #endregion

@@ -13,8 +13,6 @@ import {
 } from "lucide-react";
 import {
   getTournaments,
-  getTeams,
-  createTeam,
   addTeamToTournament,
   removeTeamFromTournament,
   getPlayers,
@@ -24,6 +22,15 @@ import {
   setTeamPlayerLineStatus,
   getMatches
 } from "../../services/scoringLocalEngine";
+import {
+  getClubTeams,
+  upsertClubMasterTeam,
+  hydrateMasterTeamsLocalFirst,
+  normalizeClubId
+} from "../../services/teamMasterService";
+import { readClubsCache } from "../../services/clubAccessService";
+import { pushClubBundleToFirebase } from "../../services/scoringCloudSync";
+import { db } from "../../config/firebase";
 import {
   searchJbscMasterPlayers,
   lookupJbscPlayerByMobile,
@@ -50,6 +57,35 @@ function deriveShortName(fullName = "") {
     .toUpperCase();
 }
 
+// Team चा club/clubId हा Tournament च्या clubId शी जुळतो का ते तपासतो
+function isTeamBelongingToTournamentClub(teamObj = {}, tournamentObj = null) {
+  const targetClubId = normalizeClubId(
+    tournamentObj?.clubId || tournamentObj?.club || "",
+    ""
+  ).toLowerCase();
+
+  if (!targetClubId) return true;
+
+  const teamClubVal = normalizeClubId(
+    teamObj?.clubId || teamObj?.club || "",
+    ""
+  ).toLowerCase();
+
+  if (!teamClubVal) return false;
+  if (teamClubVal === targetClubId) return true;
+
+  const targetPrefix = targetClubId.split(/[-_]/)[0]?.trim();
+  const teamPrefix = teamClubVal.split(/[-_]/)[0]?.trim();
+
+  return Boolean(
+    targetPrefix &&
+      teamPrefix &&
+      (targetPrefix === teamPrefix ||
+        targetClubId.startsWith(`${teamPrefix}-`) ||
+        teamClubVal.startsWith(`${targetPrefix}-`))
+  );
+}
+
 export default function TournamentTeamsView({
   tournamentId = "",
   initialTeamId = "",
@@ -59,9 +95,11 @@ export default function TournamentTeamsView({
   onProceedToMatches,
   onOpenPlayerProfile = null
 }) {
+  // #region SECTION 01: COMPONENT STATE
   // === SECTION 01: COMPONENT STATE START ===
   const [tournaments, setTournaments] = useState([]);
   const [activeTournamentId, setActiveTournamentId] = useState(tournamentId);
+  const [clubs, setClubs] = useState(() => readClubsCache());
   const [teams, setTeams] = useState([]);
   const [players, setPlayers] = useState([]);
   const [matches, setMatches] = useState([]);
@@ -79,7 +117,7 @@ export default function TournamentTeamsView({
   const [teamSearch, setTeamSearch] = useState("");
   const [selectedTeamId, setSelectedTeamId] = useState(initialTeamId || "");
 
-  // Create New Team State
+  // Create New Team State (कॉमन फील्ड्स; Tournament च्या Club ID वर लॉक/लिंक)
   const [newTeamName, setNewTeamName] = useState("");
   const [newShortName, setNewShortName] = useState("");
   const [shortNameTouched, setShortNameTouched] = useState(false);
@@ -88,6 +126,7 @@ export default function TournamentTeamsView({
   const [newTeamClub, setNewTeamClub] = useState("");
   const [newTeamSlogan, setNewTeamSlogan] = useState("");
   const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [savingTeam, setSavingTeam] = useState(false);
   const [autoAddCreatedTeam, setAutoAddCreatedTeam] = useState(true);
 
   // Squad Search & Sort
@@ -106,15 +145,26 @@ export default function TournamentTeamsView({
   const [newPlayerRole, setNewPlayerRole] = useState("All-rounder");
   const [newPlayerLineStatus, setNewPlayerLineStatus] = useState("playing");
   // === SECTION 01: COMPONENT STATE END ===
+  // #endregion
 
+  // #region SECTION 02: DATA LOAD & DERIVED LISTS
   // === SECTION 02: DATA LOAD & DERIVED LISTS START ===
   const reloadAll = () => {
     const trnList = getTournaments();
-    const tmList = getTeams();
+    const clubList = readClubsCache();
+    const tmList = getClubTeams("", { includeAllClubs: true });
     const plList = getPlayers();
     const mtList = getMatches();
 
+    console.log("[LOG][TournamentTeamsView] reloadAll:", {
+      tournamentsCount: trnList.length,
+      teamsCount: tmList.length,
+      playersCount: plList.length,
+      matchesCount: mtList.length
+    });
+
     setTournaments(trnList);
+    setClubs(clubList);
     setTeams(tmList);
     setPlayers(plList);
     setMatches(mtList);
@@ -126,6 +176,9 @@ export default function TournamentTeamsView({
 
   useEffect(() => {
     reloadAll();
+    hydrateMasterTeamsLocalFirst("", { force: false }).then(() => {
+      setTeams(getClubTeams("", { includeAllClubs: true }));
+    });
   }, [tournamentId]);
 
   useEffect(() => {
@@ -176,6 +229,23 @@ export default function TournamentTeamsView({
     [tournaments, activeTournamentId]
   );
 
+  // Tournament चा निश्चित Club ID (उदा. JBSC-C101)
+  const effectiveTournamentClubId = useMemo(
+    () =>
+      normalizeClubId(
+        activeTournament?.clubId || activeTournament?.club || "",
+        ""
+      ),
+    [activeTournament]
+  );
+
+  // नवीन Team तयार करताना Club नेहमी Tournament च्या Club ID वर सेट ठेवतो
+  useEffect(() => {
+    if (effectiveTournamentClubId) {
+      setNewTeamClub(effectiveTournamentClubId);
+    }
+  }, [effectiveTournamentClubId, subView]);
+
   const tournamentTeamIds = useMemo(
     () =>
       Array.isArray(activeTournament?.tournamentTeamIds)
@@ -184,12 +254,15 @@ export default function TournamentTeamsView({
     [activeTournament]
   );
 
+  // स्पर्धेत फक्त त्याच Club च्या Teams राहतील याची खात्री करून यादी तयार करतो
   const tournamentTeams = useMemo(
     () =>
       tournamentTeamIds
         .map((id) => teams.find((tm) => tm.id === id))
-        .filter(Boolean),
-    [tournamentTeamIds, teams]
+        .filter(
+          (tm) => tm && isTeamBelongingToTournamentClub(tm, activeTournament)
+        ),
+    [tournamentTeamIds, teams, activeTournament]
   );
 
   const teamMap = useMemo(
@@ -202,20 +275,23 @@ export default function TournamentTeamsView({
     [players]
   );
 
+  // फक्त Tournament च्या Club ID मधीलच आधीचे संघ Add करण्यासाठी उपलब्ध होतील
   const searchableAvailableTeams = useMemo(() => {
     const q = teamSearch.trim().toLowerCase();
     return teams.filter((tm) => {
       if (tournamentTeamIds.includes(tm.id)) return false;
+      if (!isTeamBelongingToTournamentClub(tm, activeTournament)) return false;
       if (!q) return true;
       return (
         String(tm.teamCode || "").toLowerCase().includes(q) ||
         String(tm.shortName || "").toLowerCase().includes(q) ||
         String(tm.name || "").toLowerCase().includes(q) ||
         String(tm.place || "").toLowerCase().includes(q) ||
-        String(tm.club || "").toLowerCase().includes(q)
+        String(tm.club || "").toLowerCase().includes(q) ||
+        String(tm.clubId || "").toLowerCase().includes(q)
       );
     });
-  }, [teams, tournamentTeamIds, teamSearch]);
+  }, [teams, tournamentTeamIds, activeTournament, teamSearch]);
 
   const currentTeam = useMemo(
     () => teams.find((tm) => tm.id === selectedTeamId) || null,
@@ -228,6 +304,18 @@ export default function TournamentTeamsView({
   );
 
   const squadPlayerIds = useMemo(() => Object.keys(rosterMap), [rosterMap]);
+
+  useEffect(() => {
+    if (currentTeam) {
+      console.log("[LOG][TournamentTeamsView] currentTeam roster state:", {
+        teamId: currentTeam.id,
+        teamName: currentTeam.name,
+        clubId: currentTeam.clubId || currentTeam.club,
+        rosterKeys: Object.keys(currentTeam.squadRoster || {}),
+        squadRoster: currentTeam.squadRoster || {}
+      });
+    }
+  }, [currentTeam, teams]);
 
   const filterAndSortRosterPlayers = (statusFilter) => {
     const q = squadFilterQuery.trim().toLowerCase();
@@ -353,8 +441,23 @@ export default function TournamentTeamsView({
     return Array.from(mergedMap.values());
   }, [currentTeam, tournaments, currentTeamAllMatches]);
   // === SECTION 02: DATA LOAD & DERIVED LISTS END ===
+  // #endregion
 
+  // #region SECTION 03: TEAM & SQUAD HANDLERS
   // === SECTION 03: TEAM & SQUAD HANDLERS START ===
+  const syncTournamentTeamsBundle = async (targetClubId) => {
+    const cleanCid = normalizeClubId(targetClubId || "", "");
+    if (!db || !cleanCid) return;
+    try {
+      await pushClubBundleToFirebase(db, cleanCid, {
+        tournaments: getTournaments(),
+        teams: getClubTeams("", { includeAllClubs: true })
+      });
+    } catch (err) {
+      console.warn("[TOURNAMENT_TEAMS_BUNDLE_SYNC]", err?.message || err);
+    }
+  };
+
   const openTeamDetailSubView = (teamId, initialTabName = "overview") => {
     setSelectedTeamId(teamId);
     setTeamDetailTab(initialTabName);
@@ -365,18 +468,29 @@ export default function TournamentTeamsView({
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  const handleAddExistingTeam = (teamId) => {
+  const handleAddExistingTeam = async (teamId) => {
     if (!activeTournament) {
       showError("स्पर्धा निवडा", "कृपया आधी स्पर्धा निवडा किंवा तयार करा.");
       return;
     }
+
+    const tmObj = teamMap[teamId];
+    if (tmObj && !isTeamBelongingToTournamentClub(tmObj, activeTournament)) {
+      showError(
+        "वेगळा Club",
+        `हा संघ "${effectiveTournamentClubId}" या स्पर्धेच्या Club चा नाही.`
+      );
+      return;
+    }
+
     addTeamToTournament(activeTournament.id, teamId);
     setSelectedTeamId(teamId);
     reloadAll();
+    await syncTournamentTeamsBundle(effectiveTournamentClubId);
     showSuccess("संघ जोडला", "संघ स्पर्धेत समाविष्ट केला आहे.");
   };
 
-  const handleRemoveTeam = (teamId) => {
+  const handleRemoveTeam = async (teamId) => {
     if (!activeTournament) return;
     removeTeamFromTournament(activeTournament.id, teamId);
     if (selectedTeamId === teamId) {
@@ -384,6 +498,7 @@ export default function TournamentTeamsView({
       setSubView("teams_list");
     }
     reloadAll();
+    await syncTournamentTeamsBundle(effectiveTournamentClubId);
     showSuccess("संघ काढला", "संघ स्पर्धेतून काढून टाकला आहे.");
   };
 
@@ -415,7 +530,8 @@ export default function TournamentTeamsView({
     }
   };
 
-  const handleCreateTeamSubmit = (e) => {
+  // नवीन संघ Tournament च्या Club ID नुसारच Master ('master_teams' + कॅश + Local) मध्ये सेव्ह करतो
+  const handleCreateTeamSubmit = async (e) => {
     e.preventDefault();
     if (!newTeamName.trim()) {
       showError("संघाचे नाव आवश्यक", "कृपया Team Name लिहा.");
@@ -424,35 +540,77 @@ export default function TournamentTeamsView({
 
     const finalShort =
       newShortName.trim().toUpperCase() || deriveShortName(newTeamName);
+    const resolvedClub = normalizeClubId(
+      effectiveTournamentClubId || newTeamClub.trim(),
+      ""
+    );
 
-    const created = createTeam({
-      name: newTeamName.trim(),
-      shortName: finalShort,
-      place: newTeamPlace.trim(),
-      logoUrl: newTeamLogo.trim(),
-      club: newTeamClub.trim() || activeTournament?.club || "",
-      slogan: newTeamSlogan.trim()
-    });
+    setSavingTeam(true);
+    try {
+      const res = await upsertClubMasterTeam(
+        resolvedClub,
+        {
+          name: newTeamName.trim(),
+          shortName: finalShort,
+          place: newTeamPlace.trim(),
+          logoUrl: newTeamLogo.trim(),
+          club: resolvedClub,
+          clubId: resolvedClub,
+          slogan: newTeamSlogan.trim()
+        },
+        {
+          source: "tournament_create_team",
+          preventDuplicateInClub: true,
+          syncFirestore: true
+        }
+      );
 
-    if (autoAddCreatedTeam && activeTournament && created) {
-      addTeamToTournament(activeTournament.id, created.id);
-      setSelectedTeamId(created.id);
+      if (!res?.ok && res?.reason === "DUPLICATE_IN_CLUB") {
+        showError(
+          "डुप्लिकेट संघ नाव",
+          `"${resolvedClub || "क्लब"}" मध्ये "${newTeamName.trim()}" हा संघ आधीच आहे.`
+        );
+        return;
+      }
+
+      const created = res?.team;
+      if (autoAddCreatedTeam && activeTournament && created?.id) {
+        addTeamToTournament(activeTournament.id, created.id);
+        setSelectedTeamId(created.id);
+      }
+
+      setNewTeamName("");
+      setNewShortName("");
+      setShortNameTouched(false);
+      setNewTeamPlace("");
+      setNewTeamLogo("");
+      setNewTeamClub(resolvedClub);
+      setNewTeamSlogan("");
+      setSubView("teams_list");
+      reloadAll();
+      await syncTournamentTeamsBundle(resolvedClub);
+      showSuccess(
+        "नवीन संघ तयार",
+        `"${created?.name || newTeamName.trim()}" (${created?.id || ""}) ${
+          resolvedClub ? `[${resolvedClub}] ` : ""
+        }Master मध्ये सेव्ह झाला.`
+      );
+    } finally {
+      setSavingTeam(false);
     }
-
-    setNewTeamName("");
-    setNewShortName("");
-    setShortNameTouched(false);
-    setNewTeamPlace("");
-    setNewTeamLogo("");
-    setNewTeamClub("");
-    setNewTeamSlogan("");
-    setSubView("teams_list");
-    reloadAll();
-    showSuccess("नवीन संघ तयार", `"${created.name}" संघ तयार झाला आहे.`);
   };
 
   const handleAddCandidateToCurrentTeam = (candidate, status = "playing") => {
-    if (!currentTeam) return;
+    console.log("[LOG][TournamentTeamsView] handleAddCandidateToCurrentTeam:", {
+      currentTeamId: currentTeam?.id,
+      currentTeamName: currentTeam?.name,
+      candidate,
+      status
+    });
+    if (!currentTeam) {
+      console.warn("[LOG][TournamentTeamsView] currentTeam is null!");
+      return;
+    }
     const ensuredPlayer = candidate.localPlayerId
       ? players.find((p) => p.id === candidate.localPlayerId)
       : createPlayer({
@@ -463,8 +621,10 @@ export default function TournamentTeamsView({
           photoUrl: candidate.photoUrl || ""
         });
 
+    console.log("[LOG][TournamentTeamsView] ensuredPlayer:", ensuredPlayer);
     if (!ensuredPlayer) return;
-    addPlayerToTeam(currentTeam.id, ensuredPlayer.id, status);
+    const updatedTm = addPlayerToTeam(currentTeam.id, ensuredPlayer.id, status);
+    console.log("[LOG][TournamentTeamsView] after addPlayerToTeam:", updatedTm);
     reloadAll();
     showSuccess(
       "खेळाडू जोडला",
@@ -546,7 +706,9 @@ export default function TournamentTeamsView({
     );
   };
   // === SECTION 03: TEAM & SQUAD HANDLERS END ===
+  // #endregion
 
+  // #region SECTION 04: ACTIVE VIEW BODY RENDERER
   // === SECTION 04: ACTIVE VIEW BODY RENDERER START ===
   const renderActiveViewBody = () => {
     if (subView === "create_team") {
@@ -622,15 +784,31 @@ export default function TournamentTeamsView({
 
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Club
+                  Club (Tournament Club ID)
                 </label>
-                <input
-                  type="text"
-                  value={newTeamClub}
-                  onChange={(e) => setNewTeamClub(e.target.value)}
-                  placeholder="उदा. JBSC"
-                  className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                />
+                {effectiveTournamentClubId ? (
+                  <div className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-400/35 text-xs font-mono font-bold text-amber-300 truncate">
+                    {effectiveTournamentClubId}
+                  </div>
+                ) : (
+                  <>
+                    <input
+                      type="text"
+                      list="tournament-team-clubs"
+                      value={newTeamClub}
+                      onChange={(e) => setNewTeamClub(e.target.value)}
+                      placeholder="Club ID निवडा किंवा टाका"
+                      className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                    />
+                    <datalist id="tournament-team-clubs">
+                      {(clubs || []).map((c) => (
+                        <option key={c.id || c.name} value={c.id || c.name}>
+                          {c.name || c.id}
+                        </option>
+                      ))}
+                    </datalist>
+                  </>
+                )}
               </div>
             </div>
 
@@ -713,11 +891,11 @@ export default function TournamentTeamsView({
               </button>
               <button
                 type="submit"
-                disabled={uploadingLogo}
+                disabled={uploadingLogo || savingTeam}
                 className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs sm:text-sm font-black cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>संघ सेव्ह करा</span>
+                <span>{savingTeam ? "सेव्ह होत आहे..." : "संघ सेव्ह करा"}</span>
               </button>
             </div>
           </form>
@@ -727,8 +905,8 @@ export default function TournamentTeamsView({
 
     if (subView === "add_player") {
       return (
-        <div className="space-y-3.5 text-white">
-          <div className="flex items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800">
+        <div className="space-y-3.5 text-white min-h-[calc(100vh-140px)] flex flex-col">
+          <div className="flex items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <Plus className="w-4 h-4 text-amber-400 shrink-0" />
               <h2 className="text-sm sm:text-base font-black truncate">
@@ -748,8 +926,8 @@ export default function TournamentTeamsView({
             </button>
           </div>
 
-          <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-3">
-            <div className="relative">
+          <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-3 flex-1 flex flex-col min-h-0">
+            <div className="relative shrink-0">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
@@ -761,12 +939,12 @@ export default function TournamentTeamsView({
             </div>
 
             {searchingMaster && (
-              <div className="text-[11px] text-amber-300">
+              <div className="text-[11px] text-amber-300 shrink-0">
                 Master Players शोधत आहे...
               </div>
             )}
 
-            <div className="space-y-2 max-h-96 overflow-y-auto">
+            <div className="space-y-2 flex-1 overflow-y-auto pr-0.5">
               {combinedCandidatesToAdd.length > 0 ? (
                 combinedCandidatesToAdd.map((item, idx) => (
                   <div
@@ -1021,9 +1199,16 @@ export default function TournamentTeamsView({
                   <span>स्पर्धा</span>
                 </button>
               )}
-              <h1 className="text-sm sm:text-xl font-black text-white truncate">
-                संघ (Teams)
-              </h1>
+              <div className="min-w-0">
+                <h1 className="text-sm sm:text-xl font-black text-white truncate">
+                  संघ (Teams)
+                </h1>
+                {effectiveTournamentClubId && (
+                  <div className="text-[10px] font-mono text-amber-300 truncate">
+                    Club ID: {effectiveTournamentClubId}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -1081,7 +1266,9 @@ export default function TournamentTeamsView({
                 type="text"
                 value={teamSearch}
                 onChange={(e) => setTeamSearch(e.target.value)}
-                placeholder="जुना संघ ID / Name सर्च करा..."
+                placeholder={`${
+                  effectiveTournamentClubId || "Club"
+                } संघ ID / Name सर्च करा...`}
                 className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-slate-700 bg-slate-950 text-xs text-white"
               />
             </div>
@@ -1090,7 +1277,9 @@ export default function TournamentTeamsView({
           {teamSearch.trim() && (
             <div className="bg-slate-950 border border-amber-400/30 rounded-xl p-2.5 space-y-1.5">
               <div className="text-[11px] font-black text-amber-300">
-                आधीच्या संघांमधून जोडा:
+                {effectiveTournamentClubId
+                  ? `${effectiveTournamentClubId} क्लबच्या संघांमधून जोडा:`
+                  : "आधीच्या संघांमधून जोडा:"}
               </div>
               {searchableAvailableTeams.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
@@ -1116,7 +1305,7 @@ export default function TournamentTeamsView({
                 </div>
               ) : (
                 <div className="text-[11px] text-slate-400">
-                  जुळणारा संघ सापडला नाही. &ldquo;New Team&rdquo; वापरून तयार करा.
+                  या Club मध्ये जुळणारा संघ सापडला नाही. &ldquo;New Team&rdquo; वापरून तयार करा.
                 </div>
               )}
             </div>
@@ -1179,7 +1368,9 @@ export default function TournamentTeamsView({
     );
   };
   // === SECTION 04: ACTIVE VIEW BODY RENDERER END ===
+  // #endregion
 
+  // #region SECTION 05: MATCH DETAILS MODAL, TEAM REMOVE CONFIRM & ROOT RETURN
   // === SECTION 05: MATCH DETAILS MODAL, TEAM REMOVE CONFIRM & ROOT RETURN START ===
   const detailMatch = selectedDetailMatchId
     ? matches.find((m) => m.id === selectedDetailMatchId) || null
@@ -1306,4 +1497,5 @@ export default function TournamentTeamsView({
     </>
   );
   // === SECTION 05: MATCH DETAILS MODAL, TEAM REMOVE CONFIRM & ROOT RETURN END ===
+  // #endregion
 }

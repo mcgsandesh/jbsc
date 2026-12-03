@@ -1,10 +1,13 @@
 // src/components/scoring/masterManagementHelpers.js
 import { db } from "../config/firebase";
 
+// #region SECTION 01: CACHE KEYS, PAGINATION & MASTER PLAYERS CACHE HELPERS
+// === SECTION 01: CACHE KEYS, PAGINATION & MASTER PLAYERS CACHE HELPERS START ===
 export const LOCAL_PLAYERS_KEY = "jbsc_score_players_v1";
 export const MASTER_PLAYERS_CACHE_KEY = "jbsc_master_players_cache_v1";
 export const PAGE_SIZE = 20;
 
+// localStorage मधून Master Players कॅश (यादी व last synced वेळ) वाचतो (0 Firestore Reads)
 export function readMasterPlayersCache() {
   try {
     const raw = localStorage.getItem(MASTER_PLAYERS_CACHE_KEY);
@@ -20,6 +23,7 @@ export function readMasterPlayersCache() {
   return null;
 }
 
+// Master Players यादी व timestamp localStorage कॅशमध्ये सेव्ह करतो
 export function writeMasterPlayersCache(list = []) {
   try {
     localStorage.setItem(
@@ -33,7 +37,12 @@ export function writeMasterPlayersCache(list = []) {
     console.warn("[MASTER_CACHE_WRITE]", err);
   }
 }
+// === SECTION 01: CACHE KEYS, PAGINATION & MASTER PLAYERS CACHE HELPERS END ===
+// #endregion
 
+// #region SECTION 02: LOCAL PLAYER UPDATE & CLUB COLLECTION HELPERS
+// === SECTION 02: LOCAL PLAYER UPDATE & CLUB COLLECTION HELPERS START ===
+// स्थानिक (localStorage) खेळाडू रेकॉर्डवर patch व ईमेल/जीमेल फील्ड्स सिंक करून अपडेट करतो
 export function updateLocalPlayerRecord(playerId, patch = {}) {
   try {
     const raw = localStorage.getItem(LOCAL_PLAYERS_KEY);
@@ -65,12 +74,13 @@ export function updateLocalPlayerRecord(playerId, patch = {}) {
   }
 }
 
+// Tournaments, Teams आणि Players मधून उपलब्ध Club नावे/IDs गोळा करतो (हार्डकोड केलेला JBSC जोडत नाही)
 export function collectAvailableClubs(
   tournaments = [],
   teams = [],
   players = []
 ) {
-  const set = new Set(["JBSC"]);
+  const set = new Set();
   (tournaments || []).forEach((t) => {
     if (t?.club) set.add(String(t.club).trim());
     if (t?.clubId) set.add(String(t.clubId).trim());
@@ -85,7 +95,12 @@ export function collectAvailableClubs(
   });
   return Array.from(set).filter(Boolean);
 }
+// === SECTION 02: LOCAL PLAYER UPDATE & CLUB COLLECTION HELPERS END ===
+// #endregion
 
+// #region SECTION 03: FIRESTORE 'master_players' READ & DIRECT WRITE HELPERS
+// === SECTION 03: FIRESTORE 'master_players' READ & DIRECT WRITE HELPERS START ===
+// Firestore च्या 'master_players' कलेक्शनमधील सर्व खेळाडूंचे डॉक्युमेंट्स वाचतो
 export async function fetchAllMasterPlayersCollection() {
   if (!db) return [];
   try {
@@ -106,6 +121,7 @@ export async function fetchAllMasterPlayersCollection() {
   }
 }
 
+// विशिष्ट Master Player डॉक्युमेंट थेट Firestore वर merge=true ने अपडेट करतो
 export async function updateMasterPlayerDocDirect(docId, patch = {}) {
   if (!db || !docId) return false;
   try {
@@ -124,3 +140,5 @@ export async function updateMasterPlayerDocDirect(docId, patch = {}) {
     return false;
   }
 }
+// === SECTION 03: FIRESTORE 'master_players' READ & DIRECT WRITE HELPERS END ===
+// #endregion

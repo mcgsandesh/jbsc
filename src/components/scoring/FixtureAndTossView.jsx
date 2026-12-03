@@ -146,7 +146,7 @@ export default function FixtureAndTossView({
   const tournamentTeams = useMemo(() => {
     if (!activeTournament) return teams;
     const ids = activeTournament.tournamentTeamIds || [];
-    if (ids.length === 0) return teams;
+    if (ids.length === 0) return [];
     return ids.map((id) => teams.find((t) => t.id === id)).filter(Boolean);
   }, [activeTournament, teams]);
 
@@ -155,15 +155,31 @@ export default function FixtureAndTossView({
       const grpIds = Array.isArray(activeTournament?.groupTeams?.[groupName])
         ? activeTournament.groupTeams[groupName]
         : [];
-      return grpIds.map((id) => teams.find((t) => t.id === id)).filter(Boolean);
+      if (grpIds.length > 0) {
+        return grpIds
+          .map((id) => tournamentTeams.find((t) => t.id === id) || teams.find((t) => t.id === id))
+          .filter(Boolean);
+      }
     }
     return tournamentTeams;
   }, [matchCategory, groupName, activeTournament, teams, tournamentTeams]);
 
   const tournamentMatches = useMemo(() => {
     if (!activeTournamentId) return matches;
-    return matches.filter((m) => m.tournamentId === activeTournamentId);
-  }, [matches, activeTournamentId]);
+    const direct = matches.filter((m) => m.tournamentId === activeTournamentId);
+    const mappedIds = Array.isArray(activeTournament?.tournamentMatchIds)
+      ? activeTournament.tournamentMatchIds
+      : [];
+    if (mappedIds.length === 0) return direct;
+
+    const mapById = new Map();
+    direct.forEach((m) => mapById.set(m.id, m));
+    mappedIds.forEach((mid) => {
+      const found = matches.find((m) => m.id === mid);
+      if (found && !mapById.has(found.id)) mapById.set(found.id, found);
+    });
+    return Array.from(mapById.values());
+  }, [matches, activeTournamentId, activeTournament]);
 
   const tossMatch = useMemo(
     () => matches.find((m) => m.id === tossMatchId) || null,
@@ -327,6 +343,8 @@ export default function FixtureAndTossView({
       matchNumber: existingMatch?.matchNumber,
       tournamentId: activeTournament?.id || "",
       tournamentName: activeTournament?.name || "Standalone Match",
+      club: activeTournament?.club || "",
+      clubId: activeTournament?.clubId || "",
       season: autoSeason,
       matchCategory,
       groupName: matchCategory === "points_table" ? groupName : "",

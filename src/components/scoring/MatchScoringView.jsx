@@ -19,7 +19,9 @@ import {
   startSuperOverInnings,
   setActiveBattersAndBowler,
   setTeamPlayerLineStatus,
-  applyBonusRuns
+  applyBonusRuns,
+  TOURNAMENTS_COLLECTION,
+  TOURNAMENT_MATCHES_COLLECTION
 } from "../../services/scoringLocalEngine";
 import { showSuccess, showError } from "../../utils/alert";
 import PlayerPickerList from "./PlayerPickerList";
@@ -158,15 +160,95 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   );
   // === SECTION: LOAD DATA END ===
 
-  // === SECTION 02: LIVE SOCKET, CHECKPOINT & SAFER FIREBASE SYNC HELPER START ===
+  // === SECTION 02: LIVE SOCKET, CHECKPOINT & TOURNAMENT SCORE SYNC HELPER START ===
+  // 'tournamentMatches/{trnId}/matches/{matchId}' मध्ये 1st Innings End व Match End स्कोर थेट सेव्ह करतो
+  const writeMatchMilestoneToSubCollection = async (matchObj, milestone = "") => {
+    const trnId = String(matchObj?.tournamentId || "").trim();
+    const mId = String(matchObj?.id || "").trim();
+    if (!db || !trnId || !mId) {
+      console.warn("[MILESTONE_SUB_SKIPPED]", {
+        hasDb: Boolean(db),
+        tournamentId: trnId,
+        matchId: mId,
+        milestone
+      });
+      return;
+    }
+
+    try {
+      const { doc, setDoc, arrayUnion, serverTimestamp } = await import(
+        "firebase/firestore"
+      );
+      const inn0 = Array.isArray(matchObj.innings) ? matchObj.innings[0] : null;
+      const subDocRef = doc(
+        db,
+        TOURNAMENT_MATCHES_COLLECTION,
+        trnId,
+        "matches",
+        mId
+      );
+
+      const payload = {
+        ...matchObj,
+        id: mId,
+        matchId: mId,
+        tournamentId: trnId,
+        lastMilestone: milestone || matchObj.status || "updated",
+        firstInningsSummary: inn0
+          ? {
+              runs: Number(inn0.runs || 0),
+              wickets: Number(inn0.wickets || 0),
+              legalBalls: Number(inn0.legalBalls || 0),
+              battingTeamId: inn0.battingTeamId || "",
+              bowlingTeamId: inn0.bowlingTeamId || "",
+              declared: Boolean(inn0.declared)
+            }
+          : null,
+        updatedAt: new Date().toISOString(),
+        updatedAtServer: serverTimestamp()
+      };
+
+      await setDoc(subDocRef, payload, { merge: true });
+      console.log("[MILESTONE_SUB_WRITE_OK]", {
+        path: `${TOURNAMENT_MATCHES_COLLECTION}/${trnId}/matches/${mId}`,
+        milestone,
+        firstInnScore: inn0 ? `${inn0.runs}-${inn0.wickets}` : null
+      });
+
+      await setDoc(
+        doc(db, TOURNAMENTS_COLLECTION, trnId),
+        {
+          id: trnId,
+          tournamentId: trnId,
+          tournamentMatchIds: arrayUnion(mId),
+          lastScoreMilestone: milestone || matchObj.status || "updated",
+          lastMatchId: mId,
+          updatedAtServer: serverTimestamp()
+        },
+        { merge: true }
+      );
+    } catch (err) {
+      console.error("[MILESTONE_SUB_WRITE_ERR]", {
+        path: `${TOURNAMENT_MATCHES_COLLECTION}/${trnId}/matches/${mId}`,
+        milestone,
+        code: err?.code || "unknown",
+        message: err?.message || String(err)
+      });
+    }
+  };
+
   const syncLiveAndCheckpoint = async (
     nextMatchObj,
     reason = "update",
-    milestone = ""
+    milestone = "",
+    snapshotForFirebase = null
   ) => {
     if (!nextMatchObj?.id) return;
+    const targetFirebaseMatch = snapshotForFirebase || nextMatchObj;
+
     console.log("[SCORING_LIVE_SYNC]", {
       matchId: nextMatchObj.id,
+      tournamentId: nextMatchObj.tournamentId || "",
       reason,
       milestone: milestone || null
     });
@@ -175,24 +257,35 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       saveMatchCheckpoint(nextMatchObj, reason);
       liveSocket.publishFromLocalMatch(nextMatchObj, teamMap, playerMap);
 
-      // किमान 1 इनिंग पूर्ण झाल्यावर किंवा सामना संपल्यावरच Firebase मध्ये सुरक्षित सेव्ह
-      const shouldSyncSaferFirebase =
+      // किमान 1 इनिंग पूर्ण झाल्यावर किंवा सामना संपल्यावरच Firebase मध्ये सेव्ह
+      const shouldSyncFirebase =
         milestone === "first_innings_end" ||
         milestone === "match_end" ||
-        nextMatchObj.status === "completed";
+        targetFirebaseMatch.status === "completed";
 
-      if (shouldSyncSaferFirebase && db) {
-        await syncSaferMatchToFirebase(db, nextMatchObj, playerMap, reason);
+      if (shouldSyncFirebase) {
+        await writeMatchMilestoneToSubCollection(
+          targetFirebaseMatch,
+          milestone
+        );
+        if (db) {
+          await syncSaferMatchToFirebase(
+            db,
+            targetFirebaseMatch,
+            playerMap,
+            reason
+          );
+        }
       }
 
       if (milestone === "first_innings_end" || milestone === "match_end") {
-        await syncMilestoneToFirebase(null, nextMatchObj, milestone);
+        await syncMilestoneToFirebase(db, targetFirebaseMatch, milestone);
       }
     } catch (err) {
       console.error("[SCORING_LIVE_SYNC] error:", err);
     }
   };
-  // === SECTION 02: LIVE SOCKET, CHECKPOINT & SAFER FIREBASE SYNC HELPER END ===
+  // === SECTION 02: LIVE SOCKET, CHECKPOINT & TOURNAMENT SCORE SYNC HELPER END ===
 
   // === SECTION: INNINGS & FEED START ===
   const inningsArr = Array.isArray(match?.innings) ? match.innings : [];
@@ -321,14 +414,15 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const handleConfirmYes = async () => {
     if (!confirmPrompt) return;
     let latestAfterAction = null;
+    let firebaseSnapshotObj = null;
     let milestoneTag = "";
 
     if (confirmPrompt.type === "end_first_innings") {
-      declareMatchInnings(match.id);
+      firebaseSnapshotObj = declareMatchInnings(match.id) || match;
       latestAfterAction = startNextInnings(match.id);
       milestoneTag = "first_innings_end";
     } else if (confirmPrompt.type === "end_super_first_innings") {
-      declareMatchInnings(match.id);
+      firebaseSnapshotObj = declareMatchInnings(match.id) || match;
       latestAfterAction = startSuperOverInnings(
         match.id,
         currentInn.bowlingTeamId,
@@ -347,6 +441,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
         winnerTeamId: wId,
         resultText: `${wName} Won`
       });
+      firebaseSnapshotObj = latestAfterAction;
       milestoneTag = "match_end";
     } else if (
       confirmPrompt.type === "tie_prompt" ||
@@ -368,7 +463,8 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       await syncLiveAndCheckpoint(
         latestAfterAction,
         confirmPrompt.type,
-        milestoneTag
+        milestoneTag,
+        firebaseSnapshotObj
       );
     }
   };
@@ -390,7 +486,12 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       setScorerWinnerPick(false);
       reloadData();
       if (tiedMatch) {
-        await syncLiveAndCheckpoint(tiedMatch, "match_tied", "match_end");
+        await syncLiveAndCheckpoint(
+          tiedMatch,
+          "match_tied",
+          "match_end",
+          tiedMatch
+        );
       }
       return;
     }
@@ -412,12 +513,13 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       await syncLiveAndCheckpoint(
         completedSuper,
         "super_over_winner",
-        "match_end"
+        "match_end",
+        completedSuper
       );
     }
   };
 
- const handleSaveUserMotm = async () => {
+  const handleSaveUserMotm = async () => {
     if (!selectedMotmPlayerId) {
       showError("खेळाडू निवडा", "कृपया Man of the Match साठी खेळाडू निवडा.");
       return;
@@ -447,10 +549,12 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       });
 
       if (typeof window !== "undefined") {
-  window.localStorage.setItem(`jbsc_motm_${match.id}`, JSON.stringify(motmPayload));
-}
+        window.localStorage.setItem(
+          `jbsc_motm_${match.id}`,
+          JSON.stringify(motmPayload)
+        );
+      }
 
-      // Local state मध्ये त्वरित अपडेट जेणेकरून Summary टॅबवर लगेच नाव व फोटो दिसेल
       setMatches((prev) =>
         (Array.isArray(prev) ? prev : []).map((m) =>
           m.id === match.id
@@ -460,18 +564,14 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       );
 
       if (db && match.tournamentId) {
-        await saveUserSelectedMotm(
-          db,
-          match.tournamentId,
-          match.id,
-          chosen
-        );
+        await saveUserSelectedMotm(db, match.tournamentId, match.id, chosen);
       }
 
       const finalMatchObj = updatedLocal
         ? { ...updatedLocal, manOfTheMatch: motmPayload }
         : { ...match, manOfTheMatch: motmPayload };
 
+      await writeMatchMilestoneToSubCollection(finalMatchObj, "motm_selected");
       saveMatchCheckpoint(finalMatchObj, "motm_selected");
       liveSocket.publishFromLocalMatch(finalMatchObj, teamMap, playerMap);
 
@@ -875,11 +975,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
           return `${winnerTeam.name} Won`;
         })();
 
-        const motmData = match?.manOfTheMatch || null;
-        const motmPlayerObj = motmData?.playerId
-          ? playerMap[motmData.playerId] || { name: motmData.name }
-          : null;
-
         return (
           <div className="bg-slate-900 rounded-2xl p-3 border border-slate-800 space-y-2">
             {/* --- SUB-SECTION: TOP BAR & STATUS --- */}
@@ -996,33 +1091,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
                     {computedFinishMargin}
                   </div>
                 </div>
-
-                {/* <button
-                  type="button"
-                  onClick={() => setMotmPopupOpen(true)}
-                  className="w-full bg-slate-950 hover:border-purple-400/60 rounded-xl px-3 py-2 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer transition"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <MotmAvatar
-                      playerObj={motmPlayerObj}
-                      name={motmData?.name || "MOTM"}
-                      sizeClass="w-7 h-7"
-                    />
-                    <div className="text-left min-w-0">
-                      <div className="text-[9px] font-black uppercase text-purple-300">
-                        Man of the Match
-                      </div>
-                      <div className="text-xs font-black text-white truncate">
-                        {motmData?.name || "Popup मधून MOTM निवडा"}
-                      </div>
-                    </div>
-                  </div>
-
-                  <span className="inline-flex items-center gap-1 text-[10px] font-black text-amber-300 shrink-0">
-                    <Award className="w-3.5 h-3.5" />
-                    <span>{motmData ? "बदला" : "निवडा"}</span>
-                  </span>
-                </button> */}
               </div>
             )}
           </div>
@@ -1247,13 +1315,16 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               })
             }
             onNextInnings={() => {
+              const firstInnDeclaredSnapshot =
+                declareMatchInnings(match.id) || match;
               const nextInnMatch = startNextInnings(match.id);
               reloadData();
               if (nextInnMatch) {
                 syncLiveAndCheckpoint(
                   nextInnMatch,
                   "next_innings",
-                  "first_innings_end"
+                  "first_innings_end",
+                  firstInnDeclaredSnapshot
                 );
               }
             }}

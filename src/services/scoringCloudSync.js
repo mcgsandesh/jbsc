@@ -1,26 +1,32 @@
 // src/services/scoringCloudSync.js
 
+// #region SECTION 01: STORAGE KEYS & CLUB BUNDLE HELPERS
 // === SECTION 01: STORAGE KEYS & CLUB BUNDLE HELPERS START ===
 const STORAGE_KEYS = {
-  TOURNAMENTS: "jbsc_tournaments",
-  TEAMS: "jbsc_teams",
-  PLAYERS: "jbsc_players",
-  MATCHES: "jbsc_matches"
+  TOURNAMENTS: "jbsc_score_tournaments_v1",
+  TEAMS: "jbsc_score_teams_v1",
+  PLAYERS: "jbsc_score_players_v1",
+  MATCHES: "jbsc_score_matches_v1"
 };
 
-function getHydratedFlagKey(clubId) {
-  return `jbsc_club_hydrated_${String(clubId || "default_club")}`;
+function sanitizeClubBundleKey(clubId = "") {
+  const clean = String(clubId || "").trim();
+  return clean || "default_club";
 }
 
-export function resolveClubId(userObj = null, fallbackClub = "JBSC") {
-  return (
+function getHydratedFlagKey(clubId) {
+  return `jbsc_club_hydrated_${sanitizeClubBundleKey(clubId)}`;
+}
+
+export function resolveClubId(userObj = null, fallbackClub = "") {
+  return String(
     userObj?.clubId ||
-    userObj?.mandalId ||
-    userObj?.orgId ||
-    userObj?.club ||
-    fallbackClub ||
-    "JBSC"
-  );
+      userObj?.mandalId ||
+      userObj?.orgId ||
+      userObj?.club ||
+      fallbackClub ||
+      ""
+  ).trim();
 }
 
 function readLocalArray(key) {
@@ -43,6 +49,14 @@ function writeLocalArray(key, arr) {
   }
 }
 
+function toTimestampMs(val) {
+  if (!val) return 0;
+  if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+  if (typeof val?.toMillis === "function") return Number(val.toMillis()) || 0;
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function mergeById(localArr = [], cloudArr = []) {
   const map = new Map();
   localArr.forEach((item) => {
@@ -51,8 +65,8 @@ function mergeById(localArr = [], cloudArr = []) {
   cloudArr.forEach((item) => {
     if (item && item.id) {
       const existing = map.get(item.id);
-      const localTs = Number(existing?.updatedAt || 0);
-      const cloudTs = Number(item?.updatedAt || 0);
+      const localTs = toTimestampMs(existing?.updatedAt);
+      const cloudTs = toTimestampMs(item?.updatedAt);
       if (!existing || cloudTs >= localTs) {
         map.set(item.id, { ...existing, ...item });
       }
@@ -61,7 +75,9 @@ function mergeById(localArr = [], cloudArr = []) {
   return Array.from(map.values());
 }
 // === SECTION 01: STORAGE KEYS & CLUB BUNDLE HELPERS END ===
+// #endregion
 
+// #region SECTION 02: LOCAL-FIRST + 1-TIME CLUB FETCH (TOURNAMENTS, TEAMS, PLAYERS)
 // === SECTION 02: LOCAL-FIRST + 1-TIME CLUB FETCH (TOURNAMENTS, TEAMS, PLAYERS) START ===
 /**
  * आधी localStorage मध्ये डेटा तपासतो.
@@ -70,10 +86,10 @@ function mergeById(localArr = [], cloudArr = []) {
  */
 export async function hydrateClubDataLocalFirst(
   firestoreDb,
-  clubId = "JBSC",
+  clubId = "",
   { force = false } = {}
 ) {
-  const cleanClubId = String(clubId || "JBSC").trim() || "JBSC";
+  const cleanClubId = sanitizeClubBundleKey(clubId);
   const localTournaments = readLocalArray(STORAGE_KEYS.TOURNAMENTS);
   const localTeams = readLocalArray(STORAGE_KEYS.TEAMS);
   const localPlayers = readLocalArray(STORAGE_KEYS.PLAYERS);
@@ -177,7 +193,9 @@ export async function hydrateClubDataLocalFirst(
   }
 }
 // === SECTION 02: LOCAL-FIRST + 1-TIME CLUB FETCH (TOURNAMENTS, TEAMS, PLAYERS) END ===
+// #endregion
 
+// #region SECTION 03: CLUB BUNDLE WRITE (ON SAVE / MILESTONE ONLY)
 // === SECTION 03: CLUB BUNDLE WRITE (ON SAVE / MILESTONE ONLY) START ===
 /**
  * प्रत्येक बॉलवर न चालवता फक्त Tournament/Team/Player सेव्ह करताना
@@ -185,11 +203,11 @@ export async function hydrateClubDataLocalFirst(
  */
 export async function pushClubBundleToFirebase(
   firestoreDb,
-  clubId = "JBSC",
+  clubId = "",
   payload = {}
 ) {
   if (!firestoreDb) return { ok: false, skipped: true };
-  const cleanClubId = String(clubId || "JBSC").trim() || "JBSC";
+  const cleanClubId = sanitizeClubBundleKey(clubId);
 
   try {
     const { doc, setDoc, serverTimestamp } = await import("firebase/firestore");
@@ -222,3 +240,4 @@ export async function pushClubBundleToFirebase(
   }
 }
 // === SECTION 03: CLUB BUNDLE WRITE (ON SAVE / MILESTONE ONLY) END ===
+// #endregion

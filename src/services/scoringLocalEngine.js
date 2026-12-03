@@ -1,4 +1,5 @@
 // src/services/scoringLocalEngine.js
+import { db } from "../config/firebase";
 import {
   MATCH_FORMATS,
   calculateSingleBallImpact,
@@ -8,13 +9,18 @@ import {
 
 export { MATCH_FORMATS, formatOversFromBalls };
 
+// #region SECTION 01: STORAGE, CONSTANTS & UTILITIES
 // === SECTION 01: STORAGE, CONSTANTS & UTILITIES START ===
 const STORAGE_KEYS = {
   TOURNAMENTS: "jbsc_score_tournaments_v1",
   TEAMS: "jbsc_score_teams_v1",
   PLAYERS: "jbsc_score_players_v1",
-  MATCHES: "jbsc_score_matches_v1"
+  MATCHES: "jbsc_score_matches_v1",
+  MASTER_TEAMS_CACHE: "jbsc_master_teams_cache_v1"
 };
+
+export const TOURNAMENTS_COLLECTION = "tournaments";
+export const TOURNAMENT_MATCHES_COLLECTION = "tournamentMatches";
 
 export const MATCH_TITLES = [
   "Match",
@@ -33,11 +39,65 @@ function uid(prefix = "id") {
     .slice(2, 7)}`;
 }
 
+// सोपा सिरीयल Tournament ID तयार करतो: TRN-101, TRN-102, TRN-103...
+function buildSimpleTournamentId(existingTournaments = []) {
+  let maxSeq = 100;
+  (existingTournaments || []).forEach((t) => {
+    const rawId = String(t?.id || t?.tournamentId || "").trim().toUpperCase();
+    const match = rawId.match(/^TRN-(\d+)$/);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+  });
+
+  const usedIds = new Set(
+    (existingTournaments || []).map((t) =>
+      String(t?.id || t?.tournamentId || "").trim().toUpperCase()
+    )
+  );
+
+  let candidateNum = maxSeq + 1;
+  let candidateId = `TRN-${candidateNum}`;
+  while (usedIds.has(candidateId)) {
+    candidateNum += 1;
+    candidateId = `TRN-${candidateNum}`;
+  }
+  return candidateId;
+}
+
+// Tournament ID सोबत जोडलेला सोपा Match ID तयार करतो: उदा. TRN-101-M1, TRN-101-M2
+function buildSimpleMatchId(tournamentId = "", matchNumber = 1, existingMatches = []) {
+  const cleanTrn = String(tournamentId || "").trim().toUpperCase();
+  const basePrefix = cleanTrn ? `${cleanTrn}-M` : "M-";
+  const usedIds = new Set(
+    (existingMatches || []).map((m) => String(m?.id || "").trim().toUpperCase())
+  );
+
+  let num = Math.max(1, Number(matchNumber || 1));
+  let candidate = `${basePrefix}${num}`;
+  while (usedIds.has(candidate)) {
+    num += 1;
+    candidate = `${basePrefix}${num}`;
+  }
+  return candidate;
+}
+
 function readList(key) {
   try {
     const raw = localStorage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function readMasterTeamsCacheList() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.MASTER_TEAMS_CACHE);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed?.list) ? parsed.list : [];
   } catch {
     return [];
   }
@@ -50,8 +110,118 @@ function writeList(key, list) {
     console.warn("localStorage write failed:", err);
   }
 }
-// === SECTION 01: STORAGE, CONSTANTS & UTILITIES END ===
 
+function matchesClubIdentifier(candidateVal = "", targetClubVal = "") {
+  const cand = String(candidateVal || "").trim().toLowerCase();
+  const target = String(targetClubVal || "").trim().toLowerCase();
+  if (!target) return true;
+  if (!cand) return false;
+  if (cand === target) return true;
+
+  const candPrefix = cand.split(/[-_]/)[0]?.trim();
+  const targetPrefix = target.split(/[-_]/)[0]?.trim();
+
+  return Boolean(
+    candPrefix &&
+      targetPrefix &&
+      (candPrefix === targetPrefix ||
+        target.startsWith(`${candPrefix}-`) ||
+        cand.startsWith(`${targetPrefix}-`))
+  );
+}
+
+// Tournament डॉक्युमेंट Firebase 'tournaments' कलेक्शनमध्ये सोप्या ID ने सेव्ह करतो
+export async function saveTournamentToFirebase(tournamentObj) {
+  const cleanId = String(
+    tournamentObj?.id || tournamentObj?.tournamentId || ""
+  ).trim();
+  if (!db || !cleanId) return { ok: false, reason: "NO_DB_OR_ID" };
+
+  try {
+    const { doc, setDoc, serverTimestamp } = await import("firebase/firestore");
+    const docPayload = {
+      ...tournamentObj,
+      id: cleanId,
+      tournamentId: cleanId,
+      tournamentTeamIds: Array.isArray(tournamentObj.tournamentTeamIds)
+        ? tournamentObj.tournamentTeamIds
+        : [],
+      teamMappings: Array.isArray(tournamentObj.teamMappings)
+        ? tournamentObj.teamMappings
+        : [],
+      updatedAtServer: serverTimestamp()
+    };
+
+    await setDoc(doc(db, TOURNAMENTS_COLLECTION, cleanId), docPayload, {
+      merge: true
+    });
+    return { ok: true, id: cleanId };
+  } catch (err) {
+    console.error(
+      "[TOURNAMENT_FIREBASE_SAVE_ERR]",
+      err?.code || "",
+      err?.message || err
+    );
+    return {
+      ok: false,
+      code: err?.code || "unknown",
+      error: String(err?.message || err)
+    };
+  }
+}
+
+// लोकल रिकामा असेल किंवा force=true असेल तर Firebase 'tournaments' मधून वाचून लोकलमध्ये कॅश करतो
+export async function syncTournamentsFromFirebase({ force = false } = {}) {
+  const localList = getTournaments();
+  if (!force && localList.length > 0) {
+    return { ok: true, fromCache: true, tournaments: localList };
+  }
+  if (!db) {
+    return { ok: false, fromCache: true, tournaments: localList };
+  }
+  try {
+    const { collection, getDocs } = await import("firebase/firestore");
+    const snap = await getDocs(collection(db, TOURNAMENTS_COLLECTION));
+    const cloudList = [];
+    snap.forEach((d) => {
+      const data = d.data() || {};
+      const tid = String(data.id || data.tournamentId || d.id).trim();
+      cloudList.push({
+        ...data,
+        id: tid,
+        tournamentId: tid,
+        tournamentTeamIds: Array.isArray(data.tournamentTeamIds)
+          ? data.tournamentTeamIds
+          : []
+      });
+    });
+
+    const mergedMap = new Map();
+    cloudList.forEach((item) => {
+      if (item?.id) mergedMap.set(item.id, item);
+    });
+    localList.forEach((item) => {
+      if (item?.id && !mergedMap.has(item.id)) {
+        mergedMap.set(item.id, item);
+      }
+    });
+
+    const merged = Array.from(mergedMap.values());
+    writeList(STORAGE_KEYS.TOURNAMENTS, merged);
+    return { ok: true, fromCache: false, tournaments: merged };
+  } catch (err) {
+    console.error(
+      "[TOURNAMENT_FIREBASE_FETCH_ERR]",
+      err?.code || "",
+      err?.message || err
+    );
+    return { ok: false, fromCache: true, tournaments: localList };
+  }
+}
+// === SECTION 01: STORAGE, CONSTANTS & UTILITIES END ===
+// #endregion
+
+// #region SECTION 02: TOURNAMENTS & GROUP POINTS CONFIG
 // === SECTION 02: TOURNAMENTS & GROUP POINTS CONFIG START ===
 export function getTournaments() {
   return readList(STORAGE_KEYS.TOURNAMENTS);
@@ -64,6 +234,12 @@ export function createTournament(input = {}) {
     input.format === MATCH_FORMATS.TEST
       ? MATCH_FORMATS.TEST
       : MATCH_FORMATS.ONE_DAY;
+
+  const resolvedClubId = String(input.clubId || input.club || "").trim();
+  const resolvedClubName = String(input.club || input.clubId || "").trim();
+  const simpleId =
+    String(input.id || input.tournamentId || "").trim() ||
+    buildSimpleTournamentId(list);
 
   const defaultGroups =
     mode === "league"
@@ -92,10 +268,20 @@ export function createTournament(input = {}) {
     };
   });
 
+  const initialTeamIds = Array.isArray(input.tournamentTeamIds)
+    ? Array.from(
+        new Set(
+          input.tournamentTeamIds.map((x) => String(x).trim()).filter(Boolean)
+        )
+      )
+    : [];
+
   const tournament = {
-    id: uid("trn"),
+    id: simpleId,
+    tournamentId: simpleId,
     name: String(input.name || "").trim(),
-    club: String(input.club || "JBSC").trim(),
+    club: resolvedClubName,
+    clubId: resolvedClubId,
     season: String(input.season || "2026").trim(),
     startDate: String(input.startDate || "").trim(),
     endDate: String(input.endDate || "").trim(),
@@ -105,19 +291,23 @@ export function createTournament(input = {}) {
     groups: defaultGroups,
     groupTeams: initialGroupTeams,
     groupPointsConfig: initialGroupPointsConfig,
-    tournamentTeamIds: Array.isArray(input.tournamentTeamIds)
-      ? input.tournamentTeamIds
-      : [],
+    tournamentTeamIds: initialTeamIds,
+    teamMappings: initialTeamIds.map((masterTeamId) => ({
+      tournamentId: simpleId,
+      masterTeamId
+    })),
     pointsConfig: {
       win: Number(input.pointsConfig?.win ?? 2),
       tie: Number(input.pointsConfig?.tie ?? 1),
       noResult: Number(input.pointsConfig?.noResult ?? 1),
       loss: Number(input.pointsConfig?.loss ?? 0)
     },
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
   };
 
   writeList(STORAGE_KEYS.TOURNAMENTS, [tournament, ...list]);
+  saveTournamentToFirebase(tournament);
   return tournament;
 }
 
@@ -126,9 +316,39 @@ export function updateTournament(tournamentId, patch = {}) {
   let updatedItem = null;
   const next = list.map((t) => {
     if (t.id !== tournamentId) return t;
+    const nextClubId =
+      patch.clubId !== undefined
+        ? String(patch.clubId || "").trim()
+        : t.clubId || t.club || "";
+    const nextClub =
+      patch.club !== undefined
+        ? String(patch.club || "").trim()
+        : t.club || nextClubId;
+
+    const nextTeamIds = Array.isArray(patch.tournamentTeamIds)
+      ? Array.from(
+          new Set(
+            patch.tournamentTeamIds.map((x) => String(x).trim()).filter(Boolean)
+          )
+        )
+      : Array.isArray(t.tournamentTeamIds)
+      ? t.tournamentTeamIds
+      : [];
+
+    const cleanId = String(t.id || t.tournamentId || "").trim();
+
     updatedItem = {
       ...t,
       ...patch,
+      id: cleanId,
+      tournamentId: cleanId,
+      club: nextClub,
+      clubId: nextClubId,
+      tournamentTeamIds: nextTeamIds,
+      teamMappings: nextTeamIds.map((masterTeamId) => ({
+        tournamentId: cleanId,
+        masterTeamId
+      })),
       format:
         patch.format === MATCH_FORMATS.TEST
           ? MATCH_FORMATS.TEST
@@ -148,6 +368,9 @@ export function updateTournament(tournamentId, patch = {}) {
     return updatedItem;
   });
   writeList(STORAGE_KEYS.TOURNAMENTS, next);
+  if (updatedItem) {
+    saveTournamentToFirebase(updatedItem);
+  }
   return updatedItem;
 }
 
@@ -156,6 +379,15 @@ export function deleteTournament(tournamentId) {
     STORAGE_KEYS.TOURNAMENTS,
     getTournaments().filter((t) => t.id !== tournamentId)
   );
+  if (db && tournamentId) {
+    import("firebase/firestore")
+      .then(({ doc, deleteDoc }) =>
+        deleteDoc(doc(db, TOURNAMENTS_COLLECTION, tournamentId))
+      )
+      .catch((err) =>
+        console.warn("[TOURNAMENT_FIREBASE_DELETE_ERR]", err?.message || err)
+      );
+  }
 }
 
 export function addTournamentGroup(tournamentId, groupName, pointsCfg = null) {
@@ -225,12 +457,31 @@ export function setGroupPointsConfig(tournamentId, groupName, config = {}) {
   });
 }
 
-export function addTeamToTournament(tournamentId, teamId, groupName = "") {
+export function addTeamToTournament(tournamentId, masterTeamId, groupName = "") {
   const t = getTournaments().find((item) => item.id === tournamentId);
-  if (!t || !teamId) return t;
+  const cleanTeamId = String(masterTeamId || "").trim();
+  if (!t || !cleanTeamId) return t;
+
+  const tournamentClubScope = String(t.clubId || t.club || "").trim();
+  const tmObj = getTeams().find((item) => item.id === cleanTeamId);
+  const tmClubScope = String(tmObj?.clubId || tmObj?.club || "").trim();
+
+  if (
+    tournamentClubScope &&
+    tmObj &&
+    !matchesClubIdentifier(tmClubScope, tournamentClubScope)
+  ) {
+    console.warn("[ADD_TEAM_BLOCKED_OTHER_CLUB]", {
+      tournamentId,
+      tournamentClubScope,
+      masterTeamId: cleanTeamId,
+      tmClubScope
+    });
+    return t;
+  }
 
   const tournamentTeamIds = Array.from(
-    new Set([...(t.tournamentTeamIds || []), teamId])
+    new Set([...(t.tournamentTeamIds || []), cleanTeamId])
   );
   const nextPatch = { tournamentTeamIds };
 
@@ -240,7 +491,7 @@ export function addTeamToTournament(tournamentId, teamId, groupName = "") {
     nextPatch.groups = groups;
     nextPatch.groupTeams = {
       ...(t.groupTeams || {}),
-      [groupName]: Array.from(new Set([...currentGroupList, teamId]))
+      [groupName]: Array.from(new Set([...currentGroupList, cleanTeamId]))
     };
   }
 
@@ -274,24 +525,62 @@ export function removeTeamFromTournament(tournamentId, teamId, groupName = "") {
     groupTeams: cleanedGroups
   });
 }
-// === SECTION 02: TOURNAMENT & GROUP POINTS CONFIG END ===
 
+export function getTournamentTeamsByMasterId(tournamentId = "") {
+  const trn = getTournaments().find((t) => t.id === tournamentId);
+  if (!trn) return [];
+  const allTeams = getTeams();
+  const ids = Array.isArray(trn.tournamentTeamIds)
+    ? trn.tournamentTeamIds
+    : [];
+  return ids
+    .map((tid) => allTeams.find((tm) => tm.id === tid))
+    .filter(Boolean);
+}
+// === SECTION 02: TOURNAMENT & GROUP POINTS CONFIG END ===
+// #endregion
+
+// #region SECTION 03: TEAMS & PLAYERS MANAGEMENT
 // === SECTION 03: TEAMS & PLAYERS MANAGEMENT START ===
 export function getTeams() {
-  return readList(STORAGE_KEYS.TEAMS);
+  const localTeams = readList(STORAGE_KEYS.TEAMS);
+  const masterTeams = readMasterTeamsCacheList();
+
+  const merged = new Map();
+  masterTeams.forEach((tm) => {
+    if (tm && tm.id) merged.set(tm.id, tm);
+  });
+  localTeams.forEach((tm) => {
+    if (tm && tm.id) {
+      const prev = merged.get(tm.id);
+      merged.set(tm.id, {
+        ...prev,
+        ...tm,
+        squadRoster: {
+          ...(prev?.squadRoster || {}),
+          ...(tm?.squadRoster || {})
+        }
+      });
+    }
+  });
+
+  return Array.from(merged.values());
 }
 
 export function createTeam(input = {}) {
-  const list = getTeams();
+  const list = readList(STORAGE_KEYS.TEAMS);
   const seq = list.length + 101;
+  const resolvedId = String(input.id || uid("tm")).trim();
+  const resolvedClub = String(input.club || input.clubId || "").trim();
   const team = {
-    id: uid("tm"),
-    teamCode: String(input.teamCode || `TM-${seq}`).trim(),
+    id: resolvedId,
+    teamCode: String(input.teamCode || resolvedId || `TM-${seq}`).trim(),
     shortName: String(input.shortName || "").trim().toUpperCase(),
     name: String(input.name || "").trim(),
     place: String(input.place || "").trim(),
     logoUrl: String(input.logoUrl || "").trim(),
-    club: String(input.club || "").trim(),
+    club: resolvedClub,
+    clubId: resolvedClub,
     slogan: String(input.slogan || "").trim(),
     squadRoster: input.squadRoster || {},
     createdAt: new Date().toISOString()
@@ -301,17 +590,36 @@ export function createTeam(input = {}) {
 }
 
 export function updateTeam(teamId, patch = {}) {
-  const list = getTeams();
-  let updated = null;
-  const next = list.map((tm) => {
-    if (tm.id !== teamId) return tm;
-    updated = {
-      ...tm,
-      ...patch,
-      updatedAt: new Date().toISOString()
-    };
-    return updated;
-  });
+  const rawList = readList(STORAGE_KEYS.TEAMS);
+  const mergedTeam = getTeams().find((t) => t.id === teamId);
+  if (!mergedTeam) return null;
+
+  const nextClub =
+    patch.club !== undefined
+      ? String(patch.club || "").trim()
+      : patch.clubId !== undefined
+      ? String(patch.clubId || "").trim()
+      : mergedTeam.club || mergedTeam.clubId || "";
+  const nextClubId =
+    patch.clubId !== undefined
+      ? String(patch.clubId || "").trim()
+      : patch.club !== undefined
+      ? String(patch.club || "").trim()
+      : mergedTeam.clubId || mergedTeam.club || "";
+
+  const updated = {
+    ...mergedTeam,
+    ...patch,
+    club: nextClub,
+    clubId: nextClubId,
+    updatedAt: new Date().toISOString()
+  };
+
+  const existsInRaw = rawList.some((tm) => tm.id === teamId);
+  const next = existsInRaw
+    ? rawList.map((tm) => (tm.id === teamId ? updated : tm))
+    : [updated, ...rawList];
+
   writeList(STORAGE_KEYS.TEAMS, next);
   return updated;
 }
@@ -319,7 +627,7 @@ export function updateTeam(teamId, patch = {}) {
 export function deleteTeam(teamId) {
   writeList(
     STORAGE_KEYS.TEAMS,
-    getTeams().filter((tm) => tm.id !== teamId)
+    readList(STORAGE_KEYS.TEAMS).filter((tm) => tm.id !== teamId)
   );
 }
 
@@ -395,7 +703,9 @@ export function setTeamPlayerLineStatus(teamId, playerId, lineStatus) {
   return updateTeam(teamId, { squadRoster: roster });
 }
 // === SECTION 03: TEAMS & PLAYERS MANAGEMENT END ===
+// #endregion
 
+// #region SECTION 04: EMPTY INNINGS FACTORY
 // === SECTION 04: EMPTY INNINGS FACTORY START ===
 function createEmptyInnings(
   inningsNumber,
@@ -423,7 +733,9 @@ function createEmptyInnings(
   };
 }
 // === SECTION 04: EMPTY INNINGS FACTORY END ===
+// #endregion
 
+// #region SECTION 05: MATCH FIXTURES & AUTO MATCH NUMBERING (Match 1, Match 2...)
 // === SECTION 05: MATCH FIXTURES & AUTO MATCH NUMBERING (Match 1, Match 2...) START ===
 function resolveNextMatchNumber(input, existingMatches = [], existingMatchObj = null) {
   const explicitNum = Number(
@@ -495,12 +807,18 @@ export function saveMatchFixture(input = {}) {
 
   const firstInnings = createEmptyInnings(1, teamAId, teamBId, false);
   const matchNumber = resolveNextMatchNumber(input, matches, existingMatchObj);
+  const resolvedTournamentId = tournament?.id || input.tournamentId || "";
+  const resolvedMatchId =
+    existingMatchObj?.id ||
+    String(input.id || "").trim() ||
+    buildSimpleMatchId(resolvedTournamentId, matchNumber, matches);
 
   const match = {
-    id: input.id || uid("mt"),
+    id: resolvedMatchId,
+    matchId: resolvedMatchId,
     matchNumber,
     matchLabel: `Match ${matchNumber}`,
-    tournamentId: tournament?.id || input.tournamentId || "",
+    tournamentId: resolvedTournamentId,
     tournamentName:
       tournament?.name || input.tournamentName || "Standalone Match",
     season: tournament?.season || input.season || "2026",
@@ -539,14 +857,70 @@ export function saveMatchFixture(input = {}) {
     : [match, ...matches];
 
   writeList(STORAGE_KEYS.MATCHES, nextMatches);
+  console.log("[MATCH_SAVED_LOCAL]", {
+    matchId: match.id,
+    tournamentId: match.tournamentId,
+    matchNumber: match.matchNumber
+  });
   return match;
 }
 
-export function deleteMatch(matchId) {
+export async function deleteMatch(matchId, forcedTournamentId = "") {
+  const existingMatches = getMatches();
+  const targetObj =
+    existingMatches.find((m) => m.id === matchId) || null;
+  const trnId = String(
+    forcedTournamentId || targetObj?.tournamentId || ""
+  ).trim();
+
   writeList(
     STORAGE_KEYS.MATCHES,
-    getMatches().filter((m) => m.id !== matchId)
+    existingMatches.filter((m) => m.id !== matchId)
   );
+  console.log("[MATCH_DELETED_LOCAL]", { matchId, tournamentId: trnId });
+
+  if (db && matchId) {
+    try {
+      const { doc, deleteDoc, updateDoc, arrayRemove } = await import(
+        "firebase/firestore"
+      );
+      if (trnId) {
+        await deleteDoc(
+          doc(db, TOURNAMENT_MATCHES_COLLECTION, trnId, "matches", matchId)
+        );
+        console.log("[MATCH_FIREBASE_DELETE_OK]", {
+          path: `${TOURNAMENT_MATCHES_COLLECTION}/${trnId}/matches/${matchId}`
+        });
+
+        try {
+          await updateDoc(doc(db, TOURNAMENTS_COLLECTION, trnId), {
+            tournamentMatchIds: arrayRemove(matchId)
+          });
+          console.log("[TOURNAMENT_MATCH_ID_REMOVED_OK]", {
+            path: `${TOURNAMENTS_COLLECTION}/${trnId}`,
+            removedMatchId: matchId
+          });
+        } catch (tourneyErr) {
+          console.warn(
+            "[TOURNAMENT_MATCH_ID_REMOVE_WARN]",
+            tourneyErr?.code || "",
+            tourneyErr?.message || tourneyErr
+          );
+        }
+      } else {
+        console.warn("[MATCH_FIREBASE_DELETE_SKIPPED_NO_TOURNAMENT_ID]", {
+          matchId
+        });
+      }
+    } catch (err) {
+      console.error("[MATCH_FIREBASE_DELETE_ERR]", {
+        matchId,
+        tournamentId: trnId,
+        code: err?.code || "unknown",
+        message: err?.message || String(err)
+      });
+    }
+  }
 }
 
 export function applyMatchToss(matchId, wonByTeamId, decision) {
@@ -578,7 +952,9 @@ export function applyMatchToss(matchId, wonByTeamId, decision) {
   return updatedMatch;
 }
 // === SECTION 05: MATCH FIXTURES & AUTO MATCH NUMBERING (Match 1, Match 2...) END ===
+// #endregion
 
+// #region SECTION 06: RECOMPUTE INNINGS, BALL RECORDING & UNDO
 // === SECTION 06: RECOMPUTE INNINGS, BALL RECORDING & UNDO START ===
 export function recomputeInningsState(
   innings,
@@ -841,7 +1217,9 @@ export function undoLastMatchBall(matchId) {
   return updatedMatch;
 }
 // === SECTION 06: RECOMPUTE INNINGS, BALL RECORDING & UNDO END ===
+// #endregion
 
+// #region SECTION 07: BONUS RUNS, SUPER OVER & INNINGS FLOW
 // === SECTION 07: BONUS RUNS, SUPER OVER & INNINGS FLOW START ===
 export function applyBonusRuns(matchId, signedDelta) {
   const matches = getMatches();
@@ -1051,7 +1429,9 @@ export function swapOnFieldStrikers(matchId) {
   });
 }
 // === SECTION 07: BONUS RUNS, SUPER OVER & INNINGS FLOW END ===
+// #endregion
 
+// #region SECTION 08: GROUP POINTS TABLE & NRR ENGINE
 // === SECTION 08: GROUP POINTS TABLE & NRR ENGINE START ===
 function ballsToDecimalOvers(legalBalls, ballsPerOver = 6) {
   const bpo = Math.max(1, Number(ballsPerOver || 6));
@@ -1208,7 +1588,9 @@ export function computeGroupPointsTable(tournament, matches, teams) {
   return resultByGroup;
 }
 // === SECTION 08: GROUP POINTS TABLE & NRR ENGINE END ===
+// #endregion
 
+// #region SECTION 09: TOURNAMENT PLAYER STATS
 // === SECTION 09: TOURNAMENT PLAYER STATS START ===
 export function computeTournamentStats(tournamentId, matches, players) {
   const trnMatches = (matches || []).filter(
@@ -1259,26 +1641,29 @@ export function computeTournamentStats(tournamentId, matches, players) {
   return { topBatters, topBowlers };
 }
 // === SECTION 09: TOURNAMENT PLAYER STATS END ===
+// #endregion
+
+// #region SECTION 10: CLUB REUSE SEARCH & CLOUD BUNDLE HYDRATION
 // === SECTION 10: CLUB REUSE SEARCH & CLOUD BUNDLE HYDRATION START ===
 export function searchReusableTeams({
   club = "",
   query = "",
   excludeTeamIds = []
 } = {}) {
-  const cleanClub = String(club || "").trim().toLowerCase();
+  const cleanClub = String(club || "").trim();
   const cleanQuery = String(query || "").trim().toLowerCase();
   const excluded = new Set(Array.isArray(excludeTeamIds) ? excludeTeamIds : []);
 
   return getTeams().filter((tm) => {
     if (!tm || excluded.has(tm.id)) return false;
-    const tmClub = String(tm.club || "").trim().toLowerCase();
-    const clubMatch = !cleanClub || !tmClub || tmClub === cleanClub;
+    const tmClub = String(tm.clubId || tm.club || "").trim();
+    const clubMatch = !cleanClub || matchesClubIdentifier(tmClub, cleanClub);
     if (!clubMatch) return false;
 
     if (!cleanQuery) return true;
     const hay = `${tm.name || ""} ${tm.shortName || ""} ${tm.teamCode || ""} ${
       tm.place || ""
-    } ${tm.club || ""}`.toLowerCase();
+    } ${tm.club || ""} ${tm.clubId || ""}`.toLowerCase();
     return hay.includes(cleanQuery);
   });
 }
@@ -1288,7 +1673,7 @@ export function searchReusablePlayers({
   query = "",
   excludePlayerIds = []
 } = {}) {
-  const cleanClub = String(club || "").trim().toLowerCase();
+  const cleanClub = String(club || "").trim();
   const cleanQuery = String(query || "").trim().toLowerCase();
   const excluded = new Set(
     Array.isArray(excludePlayerIds) ? excludePlayerIds : []
@@ -1296,8 +1681,9 @@ export function searchReusablePlayers({
 
   return getPlayers().filter((pl) => {
     if (!pl || excluded.has(pl.id)) return false;
-    const plClub = String(pl.club || "").trim().toLowerCase();
-    const clubMatch = !cleanClub || !plClub || plClub === cleanClub;
+    const plClub = String(pl.clubId || pl.club || "").trim();
+    const clubMatch =
+      !cleanClub || !plClub || matchesClubIdentifier(plClub, cleanClub);
     if (!clubMatch) return false;
 
     if (!cleanQuery) return true;
@@ -1347,3 +1733,4 @@ export function applyCloudBundleToLocal({
   };
 }
 // === SECTION 10: CLUB REUSE SEARCH & CLOUD BUNDLE HYDRATION END ===
+// #endregion

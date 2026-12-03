@@ -19,8 +19,6 @@ import {
   getTournaments,
   getTeams,
   getPlayers,
-  createTeam,
-  updateTeam,
   deleteTeam,
   createPlayer
 } from "../../services/scoringLocalEngine";
@@ -29,6 +27,13 @@ import {
   normalizeMobile10,
   normalizePlayerIdCode
 } from "../../services/playerMasterService";
+import {
+  getClubTeams,
+  findDuplicateTeamInClub,
+  upsertClubMasterTeam,
+  hydrateMasterTeamsLocalFirst,
+  normalizeClubId
+} from "../../services/teamMasterService";
 import { uploadToImgbb } from "../../services/imageUploadService";
 import { EntityCircleBadge } from "./TeamDetailSubView";
 import FaceCropperModal from "./FaceCropperModal";
@@ -102,31 +107,39 @@ export default function SuperAdminMasterManagementView({
   const [qMobileOrPlace, setQMobileOrPlace] = useState("");
   const [qClub, setQClub] = useState("JBSC");
 
+  // लोकल Tournaments, Players आणि Club Master Teams रीलोड करते
   const reloadLocalLists = () => {
     setTournaments(getTournaments());
-    setTeams(getTeams());
+    setTeams(getClubTeams("JBSC", { includeAllClubs: true }));
     setLocalPlayers(getPlayers());
   };
 
-  const syncMasterPlayersFromCloud = async (force = false) => {
+  // कॅश नसल्यास किंवा force=true असल्यावर Firestore मधून Master Players व Master Teams सिंक करते
+  const syncMasterDataFromCloud = async (force = false) => {
     const cached = readMasterPlayersCache();
     if (!force && cached && cached.list.length > 0) {
       setMasterPlayers(cached.list);
       setLastSyncedAt(cached.syncedAt);
+      await hydrateMasterTeamsLocalFirst("", { force: false });
+      reloadLocalLists();
       return;
     }
 
     setLoadingMaster(true);
     try {
-      const list = await fetchAllMasterPlayersCollection();
+      const [list, teamSync] = await Promise.all([
+        fetchAllMasterPlayersCollection(),
+        hydrateMasterTeamsLocalFirst("", { force: true })
+      ]);
       const cleanList = Array.isArray(list) ? list : [];
       setMasterPlayers(cleanList);
       writeMasterPlayersCache(cleanList);
       setLastSyncedAt(Date.now());
+      reloadLocalLists();
       if (force) {
         showSuccess(
           "Master Sync पूर्ण",
-          `${cleanList.length} Master Players सिंक झाले.`
+          `${cleanList.length} Players व ${teamSync?.teams?.length || 0} Master Teams सिंक झाले.`
         );
       }
     } catch (err) {
@@ -138,7 +151,7 @@ export default function SuperAdminMasterManagementView({
 
   useEffect(() => {
     reloadLocalLists();
-    syncMasterPlayersFromCloud(false);
+    syncMasterDataFromCloud(false);
   }, []);
 
   useEffect(() => {
@@ -307,16 +320,15 @@ export default function SuperAdminMasterManagementView({
 
   const filteredTeamsList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return (teams || []).filter((tm) => {
+    const baseTeams =
+      selectedClub === "ALL"
+        ? teams
+        : getClubTeams(selectedClub, { includeAllClubs: false });
+
+    return (baseTeams || []).filter((tm) => {
       const hasLogo = Boolean(String(tm.logoUrl || "").trim());
       if (quickChipFilter === "HAS_PHOTO" && !hasLogo) return false;
       if (quickChipFilter === "NO_PHOTO" && hasLogo) return false;
-
-      const clubMatch =
-        selectedClub === "ALL" ||
-        String(tm.club || tm.clubId || "JBSC").trim().toLowerCase() ===
-          selectedClub.toLowerCase();
-      if (!clubMatch) return false;
 
       if (!q) return true;
       const hay = `${tm.name || ""} ${tm.shortName || ""} ${
@@ -324,7 +336,7 @@ export default function SuperAdminMasterManagementView({
       } ${tm.place || ""} ${tm.club || ""}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [teams, quickChipFilter, selectedClub, searchQuery]);
+  }, [teams, selectedClub, quickChipFilter, searchQuery]);
 
   const activeDatasetLength =
     activeTab === "players"
@@ -346,6 +358,7 @@ export default function SuperAdminMasterManagementView({
   // === SECTION 02: MERGED LISTS, CHIPS & PAGINATION MEMOS END ===
 
   // === SECTION 03: EDIT, CROPPER & CACHE-SAFE SAVE HANDLERS START ===
+  // निवडलेल्या खेळाडूची माहिती एडिट फॉर्ममध्ये भरते
   const beginEditPlayer = (pl) => {
     setEditingPlayerKey(pl.rowKey);
     setPEditName(pl.name || "");
@@ -360,6 +373,7 @@ export default function SuperAdminMasterManagementView({
     setPEditPhotoY(Number(pl.photoY ?? 0));
   };
 
+  // क्रॉप केलेला खेळाडूचा फोटो किंवा संघाचा लोगो ImgBB वर अपलोड करतो
   const handleCroppedUpload = async (croppedFile) => {
     const target = cropperState?.target;
     setCropperState(null);
@@ -401,6 +415,7 @@ export default function SuperAdminMasterManagementView({
     }
   };
 
+  // खेळाडूचे बदल लोकल स्टोरेज, कॅश व Firestore 'master_players' मध्ये सेव्ह करतो
   const handleSavePlayerEdit = async (pl) => {
     const cleanName = pEditName.trim();
     if (!cleanName) {
@@ -411,7 +426,7 @@ export default function SuperAdminMasterManagementView({
     const cleanMob = normalizeMobile10(pEditMobile);
     const cleanCode = normalizePlayerIdCode(pEditCode) || pl.playerCode || "";
     const cleanEmail = String(pEditEmail || "").trim().toLowerCase();
-    const cleanClub = String(pEditClub || "JBSC").trim() || "JBSC";
+    const cleanClub = normalizeClubId(pEditClub, "JBSC");
     const cleanPhoto = pEditPhotoUrl.trim();
     const photoMeta = {
       photoUrl: cleanPhoto,
@@ -488,49 +503,72 @@ export default function SuperAdminMasterManagementView({
     showSuccess("अपडेट झाले", `${cleanName} ची माहिती व फोटो सेव्ह झाला.`);
   };
 
+  // निवडलेल्या संघाची माहिती एडिट फॉर्ममध्ये भरते
   const beginEditTeam = (tm) => {
     setEditingTeamId(tm.id);
     setTEditName(tm.name || "");
     setTEditShortName(tm.shortName || "");
     setTEditPlace(tm.place || "");
-    setTEditClub(tm.club || tm.clubId || "JBSC");
+    setTEditClub(normalizeClubId(tm.club || tm.clubId, "JBSC"));
     setTEditSlogan(tm.slogan || "");
     setTEditLogoUrl(tm.logoUrl || "");
   };
 
-  const handleSaveTeamEdit = (teamId) => {
-    if (!tEditName.trim()) {
+  // संघाचे बदल Club Master मध्ये सेव्ह करतो (त्याच क्लबमध्ये डुप्लिकेट नावासह)
+  const handleSaveTeamEdit = async (teamId) => {
+    const cleanName = tEditName.trim();
+    if (!cleanName) {
       showError("नाव आवश्यक", "संघाचे नाव लिहा.");
       return;
     }
 
-    updateTeam(teamId, {
-      name: tEditName.trim(),
-      shortName: tEditShortName.trim().toUpperCase(),
-      place: tEditPlace.trim(),
-      club: tEditClub.trim() || "JBSC",
-      slogan: tEditSlogan.trim(),
-      logoUrl: tEditLogoUrl.trim()
-    });
+    const targetClub = normalizeClubId(tEditClub, "JBSC");
+    const dup = findDuplicateTeamInClub(targetClub, cleanName, teamId);
+    if (dup) {
+      showError(
+        "डुप्लिकेट संघ नाव",
+        `"${targetClub}" क्लबमध्ये "${cleanName}" हा संघ आधीच अस्तित्वात आहे.`
+      );
+      return;
+    }
+
+    await upsertClubMasterTeam(
+      targetClub,
+      {
+        id: teamId,
+        name: cleanName,
+        shortName: tEditShortName.trim().toUpperCase(),
+        place: tEditPlace.trim(),
+        club: targetClub,
+        clubId: targetClub,
+        slogan: tEditSlogan.trim(),
+        logoUrl: tEditLogoUrl.trim()
+      },
+      { source: "master_edit", preventDuplicateInClub: true, syncFirestore: true }
+    );
 
     setEditingTeamId("");
     reloadLocalLists();
-    showSuccess("संघ अपडेट झाला", `${tEditName.trim()} ची माहिती सेव्ह झाली.`);
+    showSuccess("संघ अपडेट झाला", `${cleanName} (${targetClub}) सेव्ह झाला.`);
   };
 
+  // नवीन Player किंवा Club-wise Master Team तयार करतो
   const handleQuickAddSubmit = async (e) => {
     e.preventDefault();
-    if (!qName.trim()) {
+    const cleanName = qName.trim();
+    if (!cleanName) {
       showError("नाव आवश्यक", "कृपया नाव लिहा.");
       return;
     }
-    const clubVal =
-      (selectedClub !== "ALL" ? selectedClub : qClub) || "JBSC";
+    const clubVal = normalizeClubId(
+      selectedClub !== "ALL" ? selectedClub : qClub,
+      "JBSC"
+    );
 
     if (activeTab === "players") {
       const mob = normalizeMobile10(qMobileOrPlace);
       const created = createPlayer({
-        name: qName.trim(),
+        name: cleanName,
         mobile: mob,
         role: qShortOrRole || "All-rounder"
       });
@@ -541,22 +579,40 @@ export default function SuperAdminMasterManagementView({
         try {
           await upsertJbscMasterPlayer({
             mobile: mob,
-            fullName: qName.trim(),
+            fullName: cleanName,
             role: qShortOrRole || "All-rounder",
             club: clubVal
           });
         } catch {}
       }
-      await syncMasterPlayersFromCloud(true);
-      showSuccess("खेळाडू जोडला", `${qName.trim()} (${clubVal}) जोडला गेला.`);
+      await syncMasterDataFromCloud(true);
+      showSuccess("खेळाडू जोडला", `${cleanName} (${clubVal}) जोडला गेला.`);
     } else {
-      createTeam({
-        name: qName.trim(),
-        shortName: (qShortOrRole || qName.trim().slice(0, 3)).toUpperCase(),
-        place: qMobileOrPlace.trim(),
-        club: clubVal
-      });
-      showSuccess("संघ जोडला", `${qName.trim()} (${clubVal}) तयार झाला.`);
+      const res = await upsertClubMasterTeam(
+        clubVal,
+        {
+          name: cleanName,
+          shortName: (qShortOrRole || cleanName.slice(0, 3)).toUpperCase(),
+          place: qMobileOrPlace.trim(),
+          club: clubVal,
+          clubId: clubVal
+        },
+        {
+          source: "master_quick_add",
+          preventDuplicateInClub: true,
+          syncFirestore: true
+        }
+      );
+
+      if (!res?.ok && res?.reason === "DUPLICATE_IN_CLUB") {
+        showError(
+          "डुप्लिकेट संघ नाव",
+          `"${clubVal}" क्लबमध्ये "${cleanName}" हा संघ आधीच आहे.`
+        );
+        return;
+      }
+
+      showSuccess("संघ जोडला", `${cleanName} (${clubVal}) Master मध्ये सेव्ह झाला.`);
     }
 
     setQName("");
@@ -598,7 +654,7 @@ export default function SuperAdminMasterManagementView({
                       hour: "2-digit",
                       minute: "2-digit"
                     })}`
-                  : "master_players व Teams व्यवस्थापन"}
+                  : "master_players व Club Master Teams व्यवस्थापन"}
               </div>
             </div>
           </div>
@@ -606,10 +662,10 @@ export default function SuperAdminMasterManagementView({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => syncMasterPlayersFromCloud(true)}
+              onClick={() => syncMasterDataFromCloud(true)}
               disabled={loadingMaster}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 font-black cursor-pointer disabled:opacity-50"
-              title="Cloud मधून नवीनतम master_players आणा"
+              title="Cloud मधून नवीनतम Master Players व Master Teams आणा"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${loadingMaster ? "animate-spin" : ""}`}
@@ -794,7 +850,7 @@ export default function SuperAdminMasterManagementView({
             <div className="text-[11px] font-black text-amber-300">
               {activeTab === "players"
                 ? "नवीन Master Player जोडा"
-                : "नवीन Team तयार करा"}
+                : "नवीन Club Master Team तयार करा"}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <input
