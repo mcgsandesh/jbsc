@@ -29,6 +29,44 @@ function getMediaSrc(obj = {}) {
   );
 }
 
+function buildBadgePhotoStyle(obj = {}) {
+  const rect = obj?.cropRect;
+  if (
+    rect &&
+    typeof rect === "object" &&
+    rect.w !== undefined &&
+    rect.h !== undefined
+  ) {
+    const x = Math.max(0, Math.min(95, Number(rect.x ?? 0)));
+    const y = Math.max(0, Math.min(95, Number(rect.y ?? 0)));
+    const w = Math.max(10, Math.min(100 - x, Number(rect.w ?? 100)));
+    const h = Math.max(10, Math.min(100 - y, Number(rect.h ?? 100)));
+
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const zoom = Math.min(100 / w, 100 / h);
+    const tx = (50 - cx) * zoom;
+    const ty = (50 - cy) * zoom;
+
+    return {
+      transform: `translate(${tx}%, ${ty}%) scale(${zoom})`,
+      transformOrigin: "center center"
+    };
+  }
+
+  const zoom = Number(obj?.photoZoom ?? 1);
+  const px = Number(obj?.photoX ?? 0);
+  const py = Number(obj?.photoY ?? 0);
+  if (zoom !== 1 || px !== 0 || py !== 0) {
+    return {
+      transform: `translate(${px * 0.4}%, ${py * 0.4}%) scale(${zoom})`,
+      transformOrigin: "center center"
+    };
+  }
+
+  return undefined;
+}
+
 export function EntityCircleBadge({
   obj = null,
   label = "?",
@@ -37,6 +75,8 @@ export function EntityCircleBadge({
 }) {
   const [failed, setFailed] = useState(false);
   const src = getMediaSrc(obj || {});
+  const cropStyle = buildBadgePhotoStyle(obj || {});
+  const hasCustomCrop = Boolean(cropStyle);
 
   useEffect(() => {
     setFailed(false);
@@ -52,12 +92,19 @@ export function EntityCircleBadge({
 
   if (src && !failed) {
     return (
-      <img
-        src={src}
-        alt={label || obj?.name || "Avatar"}
-        onError={() => setFailed(true)}
-        className={`${sizeClass} rounded-full object-cover object-top bg-black border ${ringClass} shrink-0`}
-      />
+      <span
+        className={`${sizeClass} rounded-full overflow-hidden bg-black border ${ringClass} shrink-0 inline-flex items-center justify-center`}
+      >
+        <img
+          src={src}
+          alt={label || obj?.name || "Avatar"}
+          style={cropStyle}
+          onError={() => setFailed(true)}
+          className={`w-full h-full object-cover ${
+            hasCustomCrop ? "object-center" : "object-top"
+          }`}
+        />
+      </span>
     );
   }
 

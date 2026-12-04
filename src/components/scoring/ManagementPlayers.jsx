@@ -1,13 +1,16 @@
 // src/components/scoring/ManagementPlayers.jsx
-import React, { useState } from "react";
-import { Edit3, Save, X, Image as ImageIcon } from "lucide-react";
+import React, { useState, useRef } from "react";
+import { Edit3, Save, X, Image as ImageIcon, Crop } from "lucide-react";
 import { createPlayer } from "../../services/scoringLocalEngine";
 import {
   upsertJbscMasterPlayer,
   normalizeMobile10,
   normalizePlayerIdCode
 } from "../../services/playerMasterService";
-import { mergePlayerDataByClub, normalizeClubId } from "../../services/clubAccessService";
+import {
+  mergePlayerDataByClub,
+  normalizeClubId
+} from "../../services/clubAccessService";
 import { uploadToImgbb } from "../../services/imageUploadService";
 import { EntityCircleBadge } from "./TeamDetailSubView";
 import {
@@ -17,7 +20,46 @@ import {
 } from "../../services/masterManagementHelpers";
 import { showSuccess, showError } from "../../utils/alert";
 
-// खेळाडू यादी, Club-wise डेटा मर्ज व Photo Zoom/Crop एडिटर कॉम्पोनंट
+// ============================================================================
+// SECTION 01: CONSTANTS & IMAGE-RELATIVE CROP STYLE HELPER
+// ============================================================================
+const DEFAULT_CROP_RECT = { x: 15, y: 10, w: 70, h: 75 };
+
+/**
+ * प्रत्यक्षात दिसणाऱ्या इमेजच्या (0..100%) सापेक्ष cropRect { x, y, w, h }
+ * वरून कंटेनरमध्ये झूम व पॅन स्टाईल तयार करतो.
+ */
+export function getImageRelativeCropStyle(cropRect) {
+  if (
+    !cropRect ||
+    typeof cropRect !== "object" ||
+    cropRect.w === undefined ||
+    cropRect.h === undefined
+  ) {
+    return undefined;
+  }
+
+  const x = Math.max(0, Math.min(90, Number(cropRect.x ?? 0)));
+  const y = Math.max(0, Math.min(90, Number(cropRect.y ?? 0)));
+  const w = Math.max(10, Math.min(100 - x, Number(cropRect.w ?? 100)));
+  const h = Math.max(10, Math.min(100 - y, Number(cropRect.h ?? 100)));
+
+  const scale = Math.max(100 / w, 100 / h);
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+
+  const translateX = (50 - cx) * scale;
+  const translateY = (50 - cy) * scale;
+
+  return {
+    transform: `translate(${translateX}%, ${translateY}%) scale(${scale})`,
+    transformOrigin: "center center"
+  };
+}
+
+// ============================================================================
+// SECTION 02: MANAGEMENT PLAYERS COMPONENT
+// ============================================================================
 export default function ManagementPlayers({
   players = [],
   masterPlayers = [],
@@ -28,6 +70,7 @@ export default function ManagementPlayers({
   onRequestCrop = null,
   onReload = null
 }) {
+  // --- Player Edit Form State ---
   const [editingPlayerKey, setEditingPlayerKey] = useState("");
   const [pEditName, setPEditName] = useState("");
   const [pEditCode, setPEditCode] = useState("");
@@ -36,12 +79,16 @@ export default function ManagementPlayers({
   const [pEditEmail, setPEditEmail] = useState("");
   const [pEditClub, setPEditClub] = useState(defaultClub || "JBSC");
   const [pEditPhotoUrl, setPEditPhotoUrl] = useState("");
-  const [pEditPhotoZoom, setPEditPhotoZoom] = useState(1);
-  const [pEditPhotoX, setPEditPhotoX] = useState(0);
-  const [pEditPhotoY, setPEditPhotoY] = useState(0);
+  const [pEditCropRect, setPEditCropRect] = useState(DEFAULT_CROP_RECT);
   const [uploadingPlayerPhoto, setUploadingPlayerPhoto] = useState(false);
 
-  // खेळाडूचे तपशील एडिट फॉर्ममध्ये भरते
+  // --- Image-Relative Free Crop Box State ---
+  const [cropBoxOpen, setCropBoxOpen] = useState(false);
+  const [draftRect, setDraftRect] = useState(DEFAULT_CROP_RECT);
+  const [dragState, setDragState] = useState(null);
+  const cropImgRef = useRef(null);
+
+  // --- Populate Edit Form ---
   const beginEditPlayer = (pl) => {
     setEditingPlayerKey(pl.rowKey);
     setPEditName(pl.name || "");
@@ -51,39 +98,96 @@ export default function ManagementPlayers({
     setPEditEmail(pl.email || "");
     setPEditClub(normalizeClubId(pl.club, defaultClub || "JBSC"));
     setPEditPhotoUrl(pl.photoUrl || "");
-    setPEditPhotoZoom(Number(pl.photoZoom ?? 1));
-    setPEditPhotoX(Number(pl.photoX ?? 0));
-    setPEditPhotoY(Number(pl.photoY ?? 0));
+    setPEditCropRect(pl.cropRect || DEFAULT_CROP_RECT);
+    setCropBoxOpen(false);
   };
 
-  // क्रॉप केलेला खेळाडूचा फोटो ImgBB वर अपलोड करते
-  const handlePhotoFileSelected = async (file) => {
-    if (!file) return;
-    if (typeof onRequestCrop === "function") {
-      onRequestCrop(file, async (croppedFile) => {
-        if (!croppedFile) return;
-        setUploadingPlayerPhoto(true);
-        try {
-          const url = await uploadToImgbb(croppedFile, {
-            maxWidth: 400,
-            quality: 0.82,
-            namePrefix: `PL_${pEditCode || pEditName || "PLAYER"}`
-          });
-          setPEditPhotoUrl(url);
-          setPEditPhotoZoom(1);
-          setPEditPhotoX(0);
-          setPEditPhotoY(0);
-          showSuccess("फोटो अपलोड", "क्रॉप केलेला फोटो अपलोड झाला.");
-        } catch (err) {
-          showError("अपलोड त्रुटी", err.message || "फोटो अपलोड करता आला नाही.");
-        } finally {
-          setUploadingPlayerPhoto(false);
-        }
+  // --- Free Crop Box Drag & Resize Relative to Actual <img> Bounds ---
+  const openFreeCropBox = () => {
+    if (!pEditPhotoUrl.trim()) return;
+    setDraftRect(pEditCropRect || DEFAULT_CROP_RECT);
+    setCropBoxOpen(true);
+  };
+
+  const handlePointerDownBox = (e, mode = "move") => {
+    e.stopPropagation();
+    const imgEl = cropImgRef.current;
+    if (!imgEl) return;
+    const imgBounds = imgEl.getBoundingClientRect();
+    if (!imgBounds.width || !imgBounds.height) return;
+
+    setDragState({
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      imgW: imgBounds.width,
+      imgH: imgBounds.height,
+      initial: { ...draftRect }
+    });
+  };
+
+  const handlePointerMoveBox = (e) => {
+    if (!dragState) return;
+    const dxPct = ((e.clientX - dragState.startX) / dragState.imgW) * 100;
+    const dyPct = ((e.clientY - dragState.startY) / dragState.imgH) * 100;
+    const init = dragState.initial;
+
+    if (dragState.mode === "move") {
+      const nextX = Math.max(0, Math.min(100 - init.w, init.x + dxPct));
+      const nextY = Math.max(0, Math.min(100 - init.h, init.y + dyPct));
+      setDraftRect({
+        ...init,
+        x: Math.round(nextX),
+        y: Math.round(nextY)
+      });
+    } else if (dragState.mode === "resize-br") {
+      const nextW = Math.max(15, Math.min(100 - init.x, init.w + dxPct));
+      const nextH = Math.max(15, Math.min(100 - init.y, init.h + dyPct));
+      setDraftRect({
+        ...init,
+        w: Math.round(nextW),
+        h: Math.round(nextH)
       });
     }
   };
 
-  // खेळाडूचे बदल सेव्ह करते (२ ID न बनवता clubId नुसार डेटा मर्ज करून)
+  const handlePointerUpBox = () => {
+    if (dragState) setDragState(null);
+  };
+
+  const handleApplyFreeCrop = () => {
+    setPEditCropRect(draftRect);
+    setCropBoxOpen(false);
+    showSuccess(
+      "Crop Box सेट झाले",
+      `X:${draftRect.x}%, Y:${draftRect.y}%, W:${draftRect.w}%, H:${draftRect.h}%`
+    );
+  };
+
+  // --- Original Photo Upload (No Destructive Pre-Crop) ---
+  const handlePhotoFileSelected = async (file) => {
+    if (!file) return;
+    setUploadingPlayerPhoto(true);
+    try {
+      const url = await uploadToImgbb(file, {
+        maxWidth: 700,
+        quality: 0.85,
+        namePrefix: `PL_${pEditCode || pEditName || "PLAYER"}`
+      });
+      setPEditPhotoUrl(url);
+      setPEditCropRect(DEFAULT_CROP_RECT);
+      showSuccess(
+        "मूळ फोटो अपलोड",
+        "मूळ फोटो अपलोड झाला; आता Free Crop Box ने हवा तो भाग निवडा."
+      );
+    } catch (err) {
+      showError("अपलोड त्रुटी", err.message || "फोटो अपलोड करता आला नाही.");
+    } finally {
+      setUploadingPlayerPhoto(false);
+    }
+  };
+
+  // --- Save Player & Club-Merged Master Record ---
   const handleSavePlayerEdit = async (pl) => {
     const cleanName = pEditName.trim();
     if (!cleanName) {
@@ -93,20 +197,21 @@ export default function ManagementPlayers({
 
     const cleanMob = normalizeMobile10(pEditMobile);
     const cleanCode = normalizePlayerIdCode(pEditCode) || pl.playerCode || "";
-    const cleanEmail = String(pEditEmail || "").trim().toLowerCase();
+    const cleanEmail = String(pEditEmail || "")
+      .trim()
+      .toLowerCase();
     const cleanClub = normalizeClubId(pEditClub, defaultClub || "JBSC");
     const cleanPhoto = pEditPhotoUrl.trim();
-    const photoMeta = {
+
+    const cropMeta = {
       photoUrl: cleanPhoto,
-      photoZoom: Number(pEditPhotoZoom || 1),
-      photoX: Number(pEditPhotoX || 0),
-      photoY: Number(pEditPhotoY || 0)
+      cropRect: pEditCropRect
     };
 
     const mergedClubFields = mergePlayerDataByClub(pl, cleanClub, {
       role: pEditRole,
       club: cleanClub,
-      ...photoMeta
+      ...cropMeta
     });
 
     const basePatch = {
@@ -118,7 +223,7 @@ export default function ManagementPlayers({
       club: cleanClub,
       clubIds: mergedClubFields.clubIds,
       clubProfiles: mergedClubFields.clubProfiles,
-      ...photoMeta
+      ...cropMeta
     };
 
     if (pl.localId) {
@@ -129,7 +234,7 @@ export default function ManagementPlayers({
         playerCode: cleanCode,
         mobile: cleanMob,
         role: pEditRole,
-        ...photoMeta
+        ...cropMeta
       });
       if (created?.id) {
         updateLocalPlayerRecord(created.id, basePatch);
@@ -163,7 +268,7 @@ export default function ManagementPlayers({
           club: cleanClub,
           clubIds: mergedClubFields.clubIds,
           clubProfiles: mergedClubFields.clubProfiles,
-          ...photoMeta
+          ...cropMeta
         });
       } catch (err) {
         console.warn("[MASTER_MGMT_UPSERT_PLAYER]", err);
@@ -185,6 +290,9 @@ export default function ManagementPlayers({
 
   return (
     <div className="space-y-2">
+      {/* ====================================================================
+          SECTION 03: PLAYERS LIST & INLINE EDIT FORM
+         ==================================================================== */}
       {players.map((pl, idx) => {
         const isEditing = editingPlayerKey === pl.rowKey;
         const serialNo = startIndex + idx + 1;
@@ -332,57 +440,36 @@ export default function ManagementPlayers({
                 </div>
 
                 {pEditPhotoUrl && (
-                  <div className="bg-slate-900 rounded-xl p-2.5 border border-slate-800 flex items-center gap-3">
-                    <div className="w-12 h-12 rounded-full overflow-hidden border-2 border-amber-400/70 bg-slate-950 shrink-0">
-                      <img
-                        src={pEditPhotoUrl}
-                        alt={pEditName || "Preview"}
-                        style={{
-                          transform: `translate(${pEditPhotoX * 0.4}%, ${
-                            pEditPhotoY * 0.4
-                          }%) scale(${pEditPhotoZoom})`,
-                          transformOrigin: "center center"
-                        }}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <div className="flex-1 space-y-1 text-[10px]">
-                      <div className="flex justify-between text-slate-300 font-bold">
-                        <span>Zoom: {Number(pEditPhotoZoom).toFixed(2)}x</span>
-                        <span>
-                          X: {pEditPhotoX}% • Y: {pEditPhotoY}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min="1"
-                        max="2.5"
-                        step="0.05"
-                        value={pEditPhotoZoom}
-                        onChange={(e) => setPEditPhotoZoom(Number(e.target.value))}
-                        className="w-full accent-amber-400 cursor-pointer"
-                      />
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="range"
-                          min="-60"
-                          max="60"
-                          step="2"
-                          value={pEditPhotoX}
-                          onChange={(e) => setPEditPhotoX(Number(e.target.value))}
-                          className="w-full accent-sky-400 cursor-pointer"
-                        />
-                        <input
-                          type="range"
-                          min="-60"
-                          max="60"
-                          step="2"
-                          value={pEditPhotoY}
-                          onChange={(e) => setPEditPhotoY(Number(e.target.value))}
-                          className="w-full accent-emerald-400 cursor-pointer"
+                  <div className="bg-slate-900 rounded-xl p-2.5 border border-slate-800 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-12 h-12 rounded-full overflow-hidden border-2 border-amber-400/70 bg-slate-950 shrink-0">
+                        <img
+                          src={pEditPhotoUrl}
+                          alt={pEditName || "Preview"}
+                          style={getImageRelativeCropStyle(pEditCropRect)}
+                          className="w-full h-full object-cover"
                         />
                       </div>
+                      <div className="text-[10px] text-slate-300 space-y-0.5 truncate">
+                        <div className="font-black text-amber-300">
+                          Crop Box: X {pEditCropRect?.x ?? 0}% • Y{" "}
+                          {pEditCropRect?.y ?? 0}%
+                        </div>
+                        <div className="text-slate-400 font-mono">
+                          W: {pEditCropRect?.w ?? 100}% • H:{" "}
+                          {pEditCropRect?.h ?? 100}%
+                        </div>
+                      </div>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={openFreeCropBox}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 text-amber-300 border border-amber-400/40 text-xs font-black cursor-pointer shrink-0"
+                    >
+                      <Crop className="w-3.5 h-3.5" />
+                      <span>Free Crop Box</span>
+                    </button>
                   </div>
                 )}
 
@@ -404,7 +491,7 @@ export default function ManagementPlayers({
                     <label className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 font-black cursor-pointer text-xs">
                       <ImageIcon className="w-3.5 h-3.5 shrink-0" />
                       <span>
-                        {uploadingPlayerPhoto ? "Uploading..." : "Photo & Crop"}
+                        {uploadingPlayerPhoto ? "Uploading..." : "Photo Upload"}
                       </span>
                       <input
                         type="file"
@@ -434,6 +521,88 @@ export default function ManagementPlayers({
           </div>
         );
       })}
+
+      {/* ====================================================================
+          SECTION 04: IMAGE-BOUNDED FREE CROP BOX MODAL
+         ==================================================================== */}
+      {cropBoxOpen && pEditPhotoUrl && (
+        <div
+          onPointerMove={handlePointerMoveBox}
+          onPointerUp={handlePointerUpBox}
+          className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-3 select-none"
+        >
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3 text-xs text-white">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <span className="inline-flex items-center gap-1.5 font-black text-sm text-amber-300">
+                <Crop className="w-4 h-4" />
+                <span>Free Crop Box ({pEditName || "Player"})</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setCropBoxOpen(false)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold cursor-pointer"
+              >
+                रद्द
+              </button>
+            </div>
+
+            <div className="w-full h-64 rounded-xl bg-slate-950 border border-slate-700 flex items-center justify-center overflow-hidden p-2">
+              <div className="relative inline-block max-w-full max-h-full">
+                <img
+                  ref={cropImgRef}
+                  src={pEditPhotoUrl}
+                  alt="Free crop source"
+                  draggable={false}
+                  className="max-w-full max-h-60 object-contain block pointer-events-none"
+                />
+
+                <div
+                  onPointerDown={(e) => handlePointerDownBox(e, "move")}
+                  style={{
+                    left: `${draftRect.x}%`,
+                    top: `${draftRect.y}%`,
+                    width: `${draftRect.w}%`,
+                    height: `${draftRect.h}%`
+                  }}
+                  className="absolute border-2 border-amber-400 bg-amber-400/15 cursor-move shadow-[0_0_0_9999px_rgba(2,6,23,0.55)]"
+                >
+                  <div
+                    onPointerDown={(e) => handlePointerDownBox(e, "resize-br")}
+                    title="Resize Box"
+                    className="w-4 h-4 rounded-xs bg-amber-400 border border-slate-950 absolute -right-1.5 -bottom-1.5 cursor-nwse-resize"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-[10px] text-slate-300 font-mono bg-slate-950 px-3 py-2 rounded-xl border border-slate-800">
+              <span>
+                X: {draftRect.x}% • Y: {draftRect.y}%
+              </span>
+              <span>
+                W: {draftRect.w}% • H: {draftRect.h}%
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setDraftRect(DEFAULT_CROP_RECT)}
+                className="py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-black cursor-pointer"
+              >
+                Reset Box
+              </button>
+              <button
+                type="button"
+                onClick={handleApplyFreeCrop}
+                className="py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black cursor-pointer"
+              >
+                Apply Crop
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

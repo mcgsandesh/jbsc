@@ -150,6 +150,7 @@ export default function TournamentHubView({
   const [teamToAddInPointGroup, setTeamToAddInPointGroup] = useState("");
   // === SECTION 02: COMPONENT STATE END ===
 
+  // #region SECTION 03: DATA LOAD & DERIVED STATE
   // === SECTION 03: DATA LOAD & DERIVED STATE START ===
   const syncTournamentBundleToCloud = async (targetClubId, nextTournaments) => {
     const cleanCid = normalizeClubId(targetClubId || "", "");
@@ -200,7 +201,38 @@ export default function TournamentHubView({
   };
 
   useEffect(() => {
+    let active = true;
     refreshAll();
+
+    const hydrateTournamentsFromCloudIfEmpty = async () => {
+      const localTrns = getTournaments();
+      console.log("[LOG][TournamentHubView] hydrateCheck:", {
+        localTournamentsCount: localTrns.length,
+        hasDb: Boolean(db)
+      });
+      if (localTrns.length > 0 || !db) return;
+
+      try {
+        const { syncTournamentsFromFirebase } = await import(
+          "../../services/scoringLocalEngine"
+        );
+        const res = await syncTournamentsFromFirebase({ force: true });
+        console.log("[LOG][TournamentHubView] hydrateResult:", {
+          ok: Boolean(res?.ok),
+          fetchedCount: Array.isArray(res?.tournaments) ? res.tournaments.length : 0
+        });
+        if (active && res?.ok && Array.isArray(res.tournaments)) {
+          setTournaments(res.tournaments);
+        }
+      } catch (err) {
+        console.warn("[LOG][TournamentHubView] hydrateErr:", err?.message || err);
+      }
+    };
+
+    hydrateTournamentsFromCloudIfEmpty();
+    return () => {
+      active = false;
+    };
   }, [selectedTournamentId]);
 
   const activeTournament = useMemo(
@@ -289,6 +321,7 @@ export default function TournamentHubView({
     return { topBatter, topBowler, totalSixes, totalFours };
   }, [tournamentMatches, playerMap]);
   // === SECTION 03: DATA LOAD & DERIVED STATE END ===
+  // #endregion
 
   // === SECTION 04: FORM, END-TOURNAMENT & TOURNAMENT HANDLERS START ===
   const resetForm = () => {

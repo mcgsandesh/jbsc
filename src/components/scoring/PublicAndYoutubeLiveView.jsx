@@ -4,6 +4,37 @@ import { Tv, Radio, Sparkles } from "lucide-react";
 import { liveSocket } from "../../services/liveBroadcastAndBackup";
 import { formatOversFromBalls } from "../../services/matchRulesHelper";
 
+const PUB_BADGE = {
+  OK: "background:#064e3b;color:#34d399;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  INFO: "background:#1e3a8a;color:#93c5fd;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  WARN: "background:#78350f;color:#fbbf24;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  ERR: "background:#7f1d1d;color:#f87171;font-weight:bold;padding:2px 6px;border-radius:4px;"
+};
+
+// localStorage मधून सर्व सेव्ह झालेले live payloads वाचतो (१वी इनिंग संपण्याआधीही काम करतो)
+function readAllLocalLivePayloads() {
+  const list = [];
+  if (typeof window === "undefined") return list;
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith("jbsc_live_latest_")) {
+        const raw = window.localStorage.getItem(k);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.matchId) list.push(parsed);
+        }
+      }
+    }
+  } catch (err) {
+    console.error("%c[PUBLIC_LIVE][LOCAL_SCAN_ERR]%c", PUB_BADGE.ERR, "", err);
+  }
+  return list.sort((a, b) =>
+    String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+  );
+}
+
+// #region SECTION 01: BALL BADGE FORMATTER FOR PUBLIC & YOUTUBE BAR
 // === SECTION 01: BALL BADGE FORMATTER FOR PUBLIC & YOUTUBE BAR START ===
 function formatCompactBallTag(bl) {
   if (!bl) return "0";
@@ -22,7 +53,9 @@ function formatCompactBallTag(bl) {
   return `${r}${bl.isDeclare ? "D" : ""}`;
 }
 // === SECTION 01: BALL BADGE FORMATTER FOR PUBLIC & YOUTUBE BAR END ===
+// #endregion
 
+// #region SECTION 02: TEAM / PLAYER LOGO RENDERER
 // === SECTION 02: TEAM / PLAYER LOGO RENDERER START ===
 function LiveTeamLogo({ team, sizeClass = "w-8 h-8" }) {
   if (team?.logoUrl) {
@@ -44,7 +77,9 @@ function LiveTeamLogo({ team, sizeClass = "w-8 h-8" }) {
   );
 }
 // === SECTION 02: TEAM / PLAYER LOGO RENDERER END ===
+// #endregion
 
+// #region SECTION 06A: ADMIN-STYLE SCORECARD & BALL-BY-BALL RENDERER FOR PUBLIC LIVE
 // === SECTION 06A: ADMIN-STYLE SCORECARD & BALL-BY-BALL RENDERER FOR PUBLIC LIVE START ===
 function AdminStylePublicTabs({ liveData }) {
   const [subTab, setSubTab] = useState("scorecard"); // "scorecard" | "balls"
@@ -565,16 +600,27 @@ function AdminStylePublicTabs({ liveData }) {
   );
 }
 // === SECTION 06A: ADMIN-STYLE SCORECARD & BALL-BY-BALL RENDERER FOR PUBLIC LIVE END ===
+// #endregion
 
 export default function PublicAndYoutubeLiveView({
   matchId = "",
   initialMode = "public",
   wsUrl = ""
 }) {
+  // #region SECTION 03: STATE & LIVE SUBSCRIPTION
   // === SECTION 03: STATE & LIVE SUBSCRIPTION START ===
   const [mode, setMode] = useState(
     initialMode === "youtube" ? "youtube" : "public"
   );
+  const [availablePayloads, setAvailablePayloads] = useState(() =>
+    readAllLocalLivePayloads()
+  );
+  const [resolvedMatchId, setResolvedMatchId] = useState(() => {
+    if (matchId) return matchId;
+    const all = readAllLocalLivePayloads();
+    const liveFirst = all.find((x) => x.status === "live") || all[0];
+    return liveFirst?.matchId || "";
+  });
   const [liveData, setLiveData] = useState(null);
   const [sourceLabel, setSourceLabel] = useState("waiting");
 
@@ -583,34 +629,93 @@ export default function PublicAndYoutubeLiveView({
   }, [initialMode]);
 
   useEffect(() => {
-    if (!matchId) return;
-    if (wsUrl) liveSocket.setUrl(wsUrl);
+    if (matchId) {
+      setResolvedMatchId(matchId);
+      return;
+    }
+    const all = readAllLocalLivePayloads();
+    setAvailablePayloads(all);
+    const liveFirst = all.find((x) => x.status === "live") || all[0];
+    if (liveFirst?.matchId) {
+      setResolvedMatchId(liveFirst.matchId);
+    }
+  }, [matchId]);
 
-    try {
-      const rawLocal = localStorage.getItem(`jbsc_live_latest_${matchId}`);
-      if (rawLocal) {
-        setLiveData(JSON.parse(rawLocal));
-        setSourceLabel("local-cache");
+  useEffect(() => {
+    console.log("%c[PUBLIC_LIVE][EFFECT]%c", PUB_BADGE.INFO, "", {
+      propMatchId: matchId || null,
+      resolvedMatchId: resolvedMatchId || null,
+      hasWsUrl: Boolean(wsUrl)
+    });
+
+    if (wsUrl) liveSocket.setUrl(wsUrl);
+    liveSocket.connect();
+
+    if (resolvedMatchId) {
+      try {
+        const rawLocal = localStorage.getItem(
+          `jbsc_live_latest_${resolvedMatchId}`
+        );
+        if (rawLocal) {
+          setLiveData(JSON.parse(rawLocal));
+          setSourceLabel("local-cache");
+        }
+      } catch (err) {
+        console.error("%c[PUBLIC_LIVE][CACHE_ERR]%c", PUB_BADGE.ERR, "", err);
       }
-    } catch (err) {
-      console.error("[PUBLIC_LIVE_LOG] local cache read error:", err);
+      liveSocket.joinLiveRoom(resolvedMatchId);
     }
 
     const unsubscribe = liveSocket.subscribe((msg) => {
+      // जर सर्व्हरकडून अनेक मॅचेसची यादी आली तर
+      if (Array.isArray(msg?.matches) && msg.matches.length > 0) {
+        const items = msg.matches.map((x) => x?.payload || x).filter((x) => x?.matchId);
+        if (items.length > 0) {
+          setAvailablePayloads(items);
+          if (!resolvedMatchId) {
+            const pick = items.find((x) => x.status === "live") || items[0];
+            if (pick?.matchId) setResolvedMatchId(pick.matchId);
+          }
+        }
+      }
+
       const incomingPayload =
-        msg?.payload || (msg?.matchId === matchId ? msg : null);
-      if (!incomingPayload || incomingPayload.matchId !== matchId) return;
-      setLiveData(incomingPayload);
-      setSourceLabel(msg?.type ? "websocket" : "local-bus");
+        msg?.payload || (msg?.matchId ? msg : null);
+      if (!incomingPayload?.matchId) return;
+
+      setAvailablePayloads((prev) => {
+        const map = new Map(prev.map((p) => [p.matchId, p]));
+        map.set(incomingPayload.matchId, incomingPayload);
+        return Array.from(map.values());
+      });
+
+      if (!resolvedMatchId) {
+        setResolvedMatchId(incomingPayload.matchId);
+        setLiveData(incomingPayload);
+        setSourceLabel(msg?.type ? "websocket" : "local-bus");
+        return;
+      }
+
+      if (incomingPayload.matchId === resolvedMatchId) {
+        setLiveData(incomingPayload);
+        setSourceLabel(msg?.type ? "websocket" : "local-bus");
+      }
     });
 
     const onStorage = (e) => {
-      if (e.key === `jbsc_live_latest_${matchId}` && e.newValue) {
+      if (e.key && e.key.startsWith("jbsc_live_latest_") && e.newValue) {
         try {
-          setLiveData(JSON.parse(e.newValue));
-          setSourceLabel("storage-sync");
+          const parsed = JSON.parse(e.newValue);
+          if (parsed?.matchId) {
+            setAvailablePayloads(readAllLocalLivePayloads());
+            if (!resolvedMatchId || parsed.matchId === resolvedMatchId) {
+              setResolvedMatchId(parsed.matchId);
+              setLiveData(parsed);
+              setSourceLabel("storage-sync");
+            }
+          }
         } catch (err) {
-          console.error("[PUBLIC_LIVE_LOG] storage parse error:", err);
+          console.error("%c[PUBLIC_LIVE][STORAGE_ERR]%c", PUB_BADGE.ERR, "", err);
         }
       }
     };
@@ -619,33 +724,35 @@ export default function PublicAndYoutubeLiveView({
       window.addEventListener("storage", onStorage);
     }
 
-    liveSocket.joinLiveRoom(matchId);
-
     return () => {
       unsubscribe();
       if (typeof window !== "undefined") {
         window.removeEventListener("storage", onStorage);
       }
     };
-  }, [matchId, wsUrl]);
+  }, [resolvedMatchId, matchId, wsUrl]);
   // === SECTION 03: STATE & LIVE SUBSCRIPTION END ===
+  // #endregion
 
+  // #region SECTION 04: EMPTY STATE
   // === SECTION 04: EMPTY STATE START ===
   if (!liveData) {
     return (
-      <div className="bg-slate-950 text-slate-300 border border-slate-800 rounded-2xl p-5 text-center space-y-1.5 text-xs">
+      <div className="bg-slate-950 text-slate-300 border border-slate-800 rounded-2xl p-5 text-center space-y-2 text-xs">
         <div className="font-black text-amber-300">
           Live Score ची वाट पाहत आहे...
         </div>
         <div className="text-[11px] text-slate-400">
-          Match ID: <span className="font-mono">{matchId || "—"}</span> •{" "}
+          Match ID: <span className="font-mono">{resolvedMatchId || "—"}</span> •{" "}
           {sourceLabel}
         </div>
       </div>
     );
   }
   // === SECTION 04: EMPTY STATE END ===
+  // #endregion
 
+  // #region SECTION 05: YOUTUBE LIVE SCORE LINE
   // === SECTION 05: YOUTUBE LIVE SCORE LINE START ===
   if (mode === "youtube") {
     const recent = Array.isArray(liveData.recentBalls)
@@ -724,7 +831,9 @@ export default function PublicAndYoutubeLiveView({
     );
   }
   // === SECTION 05: YOUTUBE LIVE SCORE LINE END ===
+  // #endregion
 
+  // #region SECTION 06: PUBLIC LIVE SCORE SCREEN
   // === SECTION 06: PUBLIC LIVE SCORE SCREEN START ===
   const recentBalls = Array.isArray(liveData.recentBalls)
     ? liveData.recentBalls.slice(-8)
@@ -732,6 +841,25 @@ export default function PublicAndYoutubeLiveView({
 
   return (
     <div className="max-w-xl mx-auto space-y-3 text-white">
+      {availablePayloads.length > 1 && (
+        <div className="bg-slate-900 px-3 py-2 rounded-2xl border border-slate-800 flex items-center justify-between gap-2 text-xs">
+          <span className="text-slate-400 font-bold shrink-0">Match निवडा:</span>
+          <select
+            value={resolvedMatchId}
+            onChange={(e) => setResolvedMatchId(e.target.value)}
+            className="flex-1 px-2.5 py-1 rounded-xl bg-slate-950 border border-slate-700 text-white font-bold"
+          >
+            {availablePayloads.map((item) => (
+              <option key={item.matchId} value={item.matchId}>
+                {item.matchLabel || item.matchId} •{" "}
+                {item.battingTeam?.name || "Team A"} vs{" "}
+                {item.bowlingTeam?.name || "Team B"} ({item.score || "0-0"})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       <div className="flex items-center justify-between gap-2 bg-slate-900 px-3 py-2 rounded-2xl border border-slate-800 text-[11px]">
         <span className="font-bold text-slate-400 truncate">
           {[
@@ -888,4 +1016,5 @@ export default function PublicAndYoutubeLiveView({
     </div>
   );
   // === SECTION 06: PUBLIC LIVE SCORE SCREEN END ===
+  // #endregion
 }

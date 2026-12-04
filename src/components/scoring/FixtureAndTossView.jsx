@@ -9,13 +9,15 @@ import {
   CheckCircle2,
   Trash2,
   Coins,
-  Pencil
+  Pencil,
+  Share2
 } from "lucide-react";
 import {
   MATCH_FORMATS,
   MATCH_TITLES,
   getTournaments,
   getTeams,
+  getPlayers,
   getMatches,
   saveMatchFixture,
   deleteMatch,
@@ -24,26 +26,134 @@ import {
   addTeamToTournament,
   formatOversFromBalls
 } from "../../services/scoringLocalEngine";
+import { db } from "../../config/firebase";
+import { liveSocket } from "../../services/liveBroadcastAndBackup";
+import { shareTournamentFixtureImage } from "../../utils/fixtureExportHelper";
 import { showSuccess, showError } from "../../utils/alert";
+
+const FIX_BADGE = {
+  OK: "background:#064e3b;color:#34d399;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  INFO: "background:#312e81;color:#a5b4fc;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  WARN: "background:#78350f;color:#fbbf24;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  ERR: "background:#7f1d1d;color:#f87171;font-weight:bold;padding:2px 6px;border-radius:4px;"
+};
+
+const MASTER_TEAMS_CACHE_KEY = "jbsc_master_teams_cache_v1";
 
 // --- SUB-SECTION 00A: PRESET CONSTANTS ---
 const PRESET_OVERS = [4, 5, 6, 8, 10, 15, 20];
 const PRESET_BALLS_PER_OVER = [4, 5, 6, 8];
 const PRESET_PLAYERS_PER_SIDE = [8, 9, 10, 11];
 
-// === SECTION 01: TEAM LOGO BADGE HELPER (LOGO OR INITIALS FALLBACK) START ===
-// संघाचा लोगो असल्यास गोल बॅजमध्ये दाखवते; नसल्यास नावाची पहिली २ अक्षरे दाखवते
-function renderTeamLogoBadge(team, sizeClass = "w-11 h-11", textClass = "text-xs") {
+// #region SECTION 01: MASTER_TEAMS LOOKUP, NAME & LOGO BADGE HELPERS
+// === SECTION 01: MASTER_TEAMS LOOKUP, NAME & LOGO BADGE HELPERS START ===
+function getCachedMasterTeams() {
+  try {
+    const raw = localStorage.getItem(MASTER_TEAMS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed;
+    return Array.isArray(parsed?.list) ? parsed.list : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedMasterTeams(list = []) {
+  try {
+    localStorage.setItem(
+      MASTER_TEAMS_CACHE_KEY,
+      JSON.stringify({ updatedAt: Date.now(), list })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeLookupId(val = "") {
+  return String(val || "").trim().toUpperCase();
+}
+
+function resolveTeamFromMaster(teamId, masterTeams = [], localTeams = []) {
+  const cleanId = String(teamId || "").trim();
+  const target = normalizeLookupId(cleanId);
+  if (!target) return null;
+
+  const hasId = (t) => {
+    if (!t) return false;
+    const keys = [
+      t.id,
+      t.docId,
+      t.teamId,
+      t.teamCode,
+      t.code,
+      t.jbscTeamId
+    ]
+      .map(normalizeLookupId)
+      .filter(Boolean);
+    return keys.includes(target);
+  };
+
+  const mTeam = (masterTeams || []).find(hasId);
+  const lTeam = (localTeams || []).find(hasId);
+
+  const resolvedName = String(
+    mTeam?.teamName ||
+      mTeam?.name ||
+      mTeam?.fullName ||
+      mTeam?.title ||
+      lTeam?.teamName ||
+      lTeam?.name ||
+      cleanId
+  ).trim();
+
+  return {
+    ...(lTeam || {}),
+    ...(mTeam || {}),
+    id: cleanId || mTeam?.teamId || mTeam?.id || lTeam?.id,
+    name: resolvedName,
+    shortName: mTeam?.shortName || lTeam?.shortName || resolvedName,
+    logoUrl: mTeam?.logoUrl || lTeam?.logoUrl || ""
+  };
+}
+
+function getTeamDisplayName(team, fallbackName = "", defaultLabel = "Team") {
+  const looksLikeId = (val) => /^[A-Z]{2,5}[-_][A-Z0-9]{2,6}$/i.test(val);
+  const candidates = [
+    team?.teamName,
+    team?.fullName,
+    team?.name,
+    team?.title,
+    fallbackName,
+    team?.shortName
+  ]
+    .map((v) => String(v || "").trim())
+    .filter(Boolean);
+
+  if (candidates.length === 0) return defaultLabel;
+  const realName = candidates.find((c) => !looksLikeId(c));
+  return realName || candidates[0];
+}
+
+function renderTeamLogoBadge(
+  team,
+  sizeClass = "w-11 h-11",
+  textClass = "text-xs",
+  fallbackName = ""
+) {
+  const displayName = getTeamDisplayName(team, fallbackName, "Team");
   if (team?.logoUrl) {
     return (
       <img
         src={team.logoUrl}
-        alt={team.name || "Team"}
+        alt={displayName}
         className={`${sizeClass} rounded-full object-contain bg-black border border-slate-700 p-0.5 shrink-0`}
       />
     );
   }
-  const label = (team?.shortName || team?.name || "TM").slice(0, 2).toUpperCase();
+  const label = (team?.shortName || displayName || "TM")
+    .slice(0, 2)
+    .toUpperCase();
   return (
     <div
       className={`${sizeClass} rounded-full bg-slate-800 text-amber-300 font-black ${textClass} flex items-center justify-center border border-slate-700 shrink-0`}
@@ -52,10 +162,11 @@ function renderTeamLogoBadge(team, sizeClass = "w-11 h-11", textClass = "text-xs
     </div>
   );
 }
-// === SECTION 01: TEAM LOGO BADGE HELPER (LOGO OR INITIALS FALLBACK) END ===
+// === SECTION 01: MASTER_TEAMS LOOKUP, NAME & LOGO BADGE HELPERS END ===
+// #endregion
 
+// #region SECTION 02: MATCH SERIAL NUMBER HELPER
 // === SECTION 02: MATCH SERIAL NUMBER HELPER (Match 1, Match 2...) START ===
-// प्रत्येक सामन्याचा सिरीअल नंबर (1, 2, 3...) काढतो जेणेकरून क्रम अचूक राहतो
 function getMatchSerialNumber(matchObj, allMatches = []) {
   if (!matchObj) return 1;
   const savedNum = Number(matchObj.matchNumber ?? matchObj.matchNo ?? 0);
@@ -68,6 +179,7 @@ function getMatchSerialNumber(matchObj, allMatches = []) {
   return idx >= 0 ? idx + 1 : 1;
 }
 // === SECTION 02: MATCH SERIAL NUMBER HELPER (Match 1, Match 2...) END ===
+// #endregion
 
 export default function FixtureAndTossView({
   tournamentId = "",
@@ -75,22 +187,23 @@ export default function FixtureAndTossView({
   onOpenTeamOverview,
   onStartScoring
 }) {
-  // === SECTION 03: COMPONENT STATE (VIEWS, FORM, TOSS & COIN) START ===
-  // --- SUB-SECTION 03A: TOURNAMENT, TEAMS & MATCHES DATA ---
+  // #region SECTION 03: COMPONENT STATE
+  // === SECTION 03: COMPONENT STATE (VIEWS, FORM, TOSS, SHARE & COIN) START ===
   const [tournaments, setTournaments] = useState([]);
   const [activeTournamentId, setActiveTournamentId] = useState(tournamentId);
   const [teams, setTeams] = useState([]);
+  const [masterTeams, setMasterTeams] = useState(() => getCachedMasterTeams());
+  const [players, setPlayers] = useState([]);
   const [matches, setMatches] = useState([]);
 
-  // --- SUB-SECTION 03B: SUB-VIEW & MODAL STATES ---
   // subView: "list" | "form" | "toss" | "pick_team_a" | "pick_team_b"
   const [subView, setSubView] = useState("list");
   const [editingMatchId, setEditingMatchId] = useState("");
   const [tossMatchId, setTossMatchId] = useState("");
   const [pendingDeleteMatchId, setPendingDeleteMatchId] = useState("");
+  const [sharingFixture, setSharingFixture] = useState(false);
 
-  // --- SUB-SECTION 03C: FIXTURE FORM & GROUP STATES ---
-  const [matchCategory, setMatchCategory] = useState("points_table"); // "points_table" | "other"
+  const [matchCategory, setMatchCategory] = useState("points_table");
   const [groupName, setGroupName] = useState("");
   const [newGroupName, setNewGroupName] = useState("");
   const [teamToAddInGroup, setTeamToAddInGroup] = useState("");
@@ -105,34 +218,189 @@ export default function FixtureAndTossView({
   const [playersPerSide, setPlayersPerSide] = useState(11);
   const [scorerName, setScorerName] = useState("");
 
-  // --- SUB-SECTION 03D: DIGITAL TOSS & COIN FLIP STATES ---
   const [tossWonByTeamId, setTossWonByTeamId] = useState("");
-  const [tossDecision, setTossDecision] = useState("bat"); // "bat" | "bowl"
-  const [coinSide, setCoinSide] = useState(""); // "" | "HEAD" | "TAIL"
+  const [tossDecision, setTossDecision] = useState("bat");
+  const [coinSide, setCoinSide] = useState("");
   const [isFlippingCoin, setIsFlippingCoin] = useState(false);
-  // === SECTION 03: COMPONENT STATE (VIEWS, FORM, TOSS & COIN) END ===
+  // === SECTION 03: COMPONENT STATE (VIEWS, FORM, TOSS, SHARE & COIN) END ===
+  // #endregion
 
+  // #region SECTION 04: DATA LOADING, MASTER_TEAMS, FIRESTORE HYDRATE & WS BROADCAST
   // === SECTION 04: DATA LOADING & DERIVED MEMOS START ===
-  // --- SUB-SECTION 04A: LOCAL ENGINE SYNC ---
-  const reloadAll = () => {
+  const hydrateMasterTeamsFromFirebase = async () => {
+    if (!db) return;
+    try {
+      const { collection, getDocs } = await import("firebase/firestore");
+      const snap = await getDocs(collection(db, "master_teams"));
+      const list = [];
+      snap.forEach((d) => {
+        const data = d.data() || {};
+        list.push({
+          docId: d.id,
+          id: data.teamId || data.id || d.id,
+          ...data
+        });
+      });
+      if (list.length > 0) {
+        setMasterTeams(list);
+        saveCachedMasterTeams(list);
+      }
+    } catch {
+      // ignore offline/permission fallback
+    }
+  };
+
+  const publishMatchesToWebSocket = (
+    matchesToSend = [],
+    tmList = [],
+    plList = []
+  ) => {
+    if (!Array.isArray(matchesToSend) || matchesToSend.length === 0) {
+      console.log(
+        "%c[FIXTURE][WS_SKIP]%c पाठवण्यासाठी मॅच नाहीत",
+        FIX_BADGE.WARN,
+        ""
+      );
+      return;
+    }
+    const tMap = Object.fromEntries((tmList || []).map((t) => [t.id, t]));
+    const pMap = Object.fromEntries((plList || []).map((p) => [p.id, p]));
+
+    console.log(
+      "%c[FIXTURE][WS_BROADCAST]%c",
+      FIX_BADGE.INFO,
+      "",
+      { count: matchesToSend.length }
+    );
+
+    matchesToSend.forEach((mObj) => {
+      if (!mObj?.id) return;
+      try {
+        liveSocket.publishFromLocalMatch(mObj, tMap, pMap);
+      } catch (err) {
+        console.warn("%c[FIXTURE][WS_ERR]%c", FIX_BADGE.ERR, "", mObj.id, err);
+      }
+    });
+  };
+
+  const hydrateMatchesFromFirebaseForTournament = async (
+    trnId = "",
+    currentLocalMatches = [],
+    tmList = [],
+    plList = []
+  ) => {
+    const cleanTrnId = String(trnId || "").trim();
+    if (!db || !cleanTrnId) return null;
+
+    try {
+      const { collection, getDocs } = await import("firebase/firestore");
+      const subColRef = collection(
+        db,
+        "tournamentMatches",
+        cleanTrnId,
+        "matches"
+      );
+      const snap = await getDocs(subColRef);
+
+      const cloudMatches = [];
+      snap.forEach((d) => {
+        const data = d.data() || {};
+        const mid = String(data.id || data.matchId || d.id).trim();
+        if (mid) {
+          cloudMatches.push({
+            ...data,
+            id: mid,
+            matchId: mid,
+            tournamentId: String(data.tournamentId || cleanTrnId).trim()
+          });
+        }
+      });
+
+      console.log(
+        "%c[FIXTURE][FB_HYDRATE_OK]%c",
+        FIX_BADGE.OK,
+        "",
+        {
+          tournamentId: cleanTrnId,
+          fetchedCount: cloudMatches.length
+        }
+      );
+
+      if (cloudMatches.length === 0) return currentLocalMatches;
+
+      const mergedMap = new Map();
+      (Array.isArray(currentLocalMatches) ? currentLocalMatches : []).forEach(
+        (m) => {
+          if (m?.id) mergedMap.set(m.id, m);
+        }
+      );
+      cloudMatches.forEach((cm) => {
+        const prev = mergedMap.get(cm.id);
+        mergedMap.set(cm.id, prev ? { ...prev, ...cm } : cm);
+      });
+
+      const mergedAll = Array.from(mergedMap.values());
+      try {
+        localStorage.setItem("jbsc_score_matches_v1", JSON.stringify(mergedAll));
+      } catch {
+        // ignore
+      }
+
+      setMatches(mergedAll);
+      publishMatchesToWebSocket(cloudMatches, tmList, plList);
+      return mergedAll;
+    } catch (err) {
+      console.error("%c[FIXTURE][FB_HYDRATE_ERR]%c", FIX_BADGE.ERR, "", {
+        tournamentId: cleanTrnId,
+        code: err?.code || "unknown",
+        message: err?.message || String(err)
+      });
+      return null;
+    }
+  };
+
+  const reloadAll = ({ broadcastFixtures = false } = {}) => {
     const trnList = getTournaments();
     const tmList = getTeams();
+    const plList = getPlayers();
     const mtList = getMatches();
 
     setTournaments(trnList);
     setTeams(tmList);
+    setPlayers(plList);
     setMatches(mtList);
 
     const targetTrnId =
       tournamentId || activeTournamentId || (trnList[0]?.id ?? "");
     setActiveTournamentId(targetTrnId);
+
+    console.log("%c[FIXTURE][RELOAD]%c", FIX_BADGE.INFO, "", {
+      targetTrnId,
+      localMatchesCount: mtList.length
+    });
+
+    if (broadcastFixtures && mtList.length > 0) {
+      const scoped = targetTrnId
+        ? mtList.filter((m) => m.tournamentId === targetTrnId)
+        : mtList;
+      publishMatchesToWebSocket(scoped, tmList, plList);
+    }
+
+    if (targetTrnId) {
+      hydrateMatchesFromFirebaseForTournament(
+        targetTrnId,
+        mtList,
+        tmList,
+        plList
+      );
+    }
   };
 
   useEffect(() => {
-    reloadAll();
+    hydrateMasterTeamsFromFirebase();
+    reloadAll({ broadcastFixtures: true });
   }, [tournamentId]);
 
-  // --- SUB-SECTION 04B: DERIVED COLLECTIONS & MAPS ---
   const activeTournament = useMemo(
     () => tournaments.find((t) => t.id === activeTournamentId) || null,
     [tournaments, activeTournamentId]
@@ -144,11 +412,15 @@ export default function FixtureAndTossView({
       : MATCH_FORMATS.ONE_DAY;
 
   const tournamentTeams = useMemo(() => {
-    if (!activeTournament) return teams;
+    if (!activeTournament) {
+      return masterTeams.length > 0 ? masterTeams : teams;
+    }
     const ids = activeTournament.tournamentTeamIds || [];
     if (ids.length === 0) return [];
-    return ids.map((id) => teams.find((t) => t.id === id)).filter(Boolean);
-  }, [activeTournament, teams]);
+    return ids
+      .map((id) => resolveTeamFromMaster(id, masterTeams, teams))
+      .filter(Boolean);
+  }, [activeTournament, teams, masterTeams]);
 
   const selectableTeamsForMatch = useMemo(() => {
     if (matchCategory === "points_table" && groupName) {
@@ -157,12 +429,19 @@ export default function FixtureAndTossView({
         : [];
       if (grpIds.length > 0) {
         return grpIds
-          .map((id) => tournamentTeams.find((t) => t.id === id) || teams.find((t) => t.id === id))
+          .map((id) => resolveTeamFromMaster(id, masterTeams, teams))
           .filter(Boolean);
       }
     }
     return tournamentTeams;
-  }, [matchCategory, groupName, activeTournament, teams, tournamentTeams]);
+  }, [
+    matchCategory,
+    groupName,
+    activeTournament,
+    teams,
+    masterTeams,
+    tournamentTeams
+  ]);
 
   const tournamentMatches = useMemo(() => {
     if (!activeTournamentId) return matches;
@@ -186,14 +465,30 @@ export default function FixtureAndTossView({
     [matches, tossMatchId]
   );
 
-  const teamMap = useMemo(
-    () => Object.fromEntries(teams.map((t) => [t.id, t])),
-    [teams]
+  const teamMap = useMemo(() => {
+    const map = {};
+    const addEntry = (t) => {
+      if (!t) return;
+      const keys = [t.id, t.docId, t.teamId, t.teamCode, t.code].filter(Boolean);
+      keys.forEach((k) => {
+        const resolved = resolveTeamFromMaster(k, masterTeams, teams) || t;
+        map[k] = resolved;
+      });
+    };
+    teams.forEach(addEntry);
+    masterTeams.forEach(addEntry);
+    return map;
+  }, [teams, masterTeams]);
+
+  const playerMap = useMemo(
+    () => Object.fromEntries(players.map((p) => [p.id, p])),
+    [players]
   );
   // === SECTION 04: DATA LOADING & DERIVED MEMOS END ===
+  // #endregion
 
+  // #region SECTION 05: GROUP SETUP, EDIT & TEAM SLOT HANDLERS
   // === SECTION 05: GROUP SETUP, EDIT & TEAM SLOT HANDLERS START ===
-  // --- SUB-SECTION 05A: GROUP CREATION & TEAM ASSIGNMENT ---
   const handleCreateGroup = () => {
     if (!activeTournament || !newGroupName.trim()) {
       showError("ग्रुप नाव आवश्यक", "कृपया नवीन ग्रुप नाव लिहा (उदा. Group C).");
@@ -220,7 +515,6 @@ export default function FixtureAndTossView({
     showSuccess("संघ जोडला", `${groupName} मध्ये संघ जोडला.`);
   };
 
-  // --- SUB-SECTION 05B: FORM RESET, NEW & EDIT HANDLERS ---
   const resetFixtureForm = () => {
     setEditingMatchId("");
     const defaultCat =
@@ -247,7 +541,6 @@ export default function FixtureAndTossView({
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // फक्त "scheduled" सामन्यांसाठी Edit उपलब्ध
   const openEditScheduledMatch = (matchObj) => {
     if (matchObj.status !== "scheduled") {
       showError("Edit बंद", "Toss होऊन सामना सुरू झाल्यावर Edit करता येणार नाही.");
@@ -272,7 +565,6 @@ export default function FixtureAndTossView({
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // --- SUB-SECTION 05C: TEAM SLOT SELECTION (PREVENT DUPLICATE TEAM) ---
   const handleSelectTeamSlot = (slot, clickedTeamId) => {
     if (slot === "A") {
       if (clickedTeamId === teamBId) {
@@ -294,9 +586,10 @@ export default function FixtureAndTossView({
     }
   };
   // === SECTION 05: GROUP SETUP, EDIT & TEAM SLOT HANDLERS END ===
+  // #endregion
 
-  // === SECTION 06: COIN FLIP, PERSIST, TOSS & DELETE HANDLERS START ===
-  // --- SUB-SECTION 06A: TOSS & COIN FLIP ---
+  // #region SECTION 06: COIN FLIP, PERSIST, TOSS, SHARE & DELETE HANDLERS
+  // === SECTION 06: COIN FLIP, PERSIST, TOSS, SHARE & DELETE HANDLERS START ===
   const openTossSubView = (matchObj) => {
     setTossMatchId(matchObj.id);
     setTossWonByTeamId(matchObj.toss?.wonByTeamId || matchObj.teamAId || "");
@@ -317,7 +610,6 @@ export default function FixtureAndTossView({
     }, 320);
   };
 
-  // --- SUB-SECTION 06B: SAVE FIXTURE & APPLY TOSS ---
   const buildAndPersistMatch = (nextStatus = "scheduled") => {
     if (!teamAId || !teamBId || teamAId === teamBId) {
       showError(
@@ -365,6 +657,20 @@ export default function FixtureAndTossView({
           : nextStatus
     });
 
+    if (saved) {
+      liveSocket.publishFromLocalMatch(saved, teamMap, playerMap);
+      console.log(
+        "%c[FIXTURE][SAVED_&_WS_SENT]%c",
+        FIX_BADGE.OK,
+        "",
+        {
+          matchId: saved.id,
+          tournamentId: saved.tournamentId,
+          status: saved.status
+        }
+      );
+    }
+
     reloadAll();
     return saved;
   };
@@ -374,7 +680,10 @@ export default function FixtureAndTossView({
     const saved = buildAndPersistMatch("scheduled");
     if (!saved) return;
     setSubView("list");
-    showSuccess("Fixture सेव्ह झाले", "सामन्याचे वेळापत्रक सेव्ह केले आहे.");
+    showSuccess(
+      "Fixture सेव्ह झाले",
+      "सामन्याचे वेळापत्रक सेव्ह होऊन Live वर पाठवले आहे."
+    );
   };
 
   const handleStartMatchToToss = (e) => {
@@ -382,6 +691,43 @@ export default function FixtureAndTossView({
     const saved = buildAndPersistMatch("scheduled");
     if (!saved) return;
     openTossSubView(saved);
+  };
+
+  const handleShareFixtureImage = async () => {
+    if (!tournamentMatches.length || sharingFixture) return;
+    setSharingFixture(true);
+    try {
+      const normalizedMatches = tournamentMatches.map((m) => {
+        const rawA = resolveTeamFromMaster(m.teamAId, masterTeams, teams);
+        const rawB = resolveTeamFromMaster(m.teamBId, masterTeams, teams);
+        return {
+          ...m,
+          teamAName: getTeamDisplayName(rawA, m.teamAName, "Team 1"),
+          teamBName: getTeamDisplayName(rawB, m.teamBName, "Team 2")
+        };
+      });
+
+      const outcome = await shareTournamentFixtureImage({
+        tournament: activeTournament || { name: "Tournament" },
+        teams: tournamentTeams.length > 0 ? tournamentTeams : teams,
+        matches: normalizedMatches
+      });
+      if (outcome === "shared") {
+        showSuccess(
+          "Fixture शेअर झाले",
+          "मॅच वेळापत्रक शेअर झाले आहे."
+        );
+      } else if (outcome === "downloaded") {
+        showSuccess(
+          "Image तयार झाली",
+          "या ब्राउझरवर थेट शेअर उपलब्ध नसल्याने Fixture PNG डाउनलोड झाले आहे."
+        );
+      }
+    } catch (err) {
+      showError("Share त्रुटी", err.message || "Fixture इमेज शेअर करता आली नाही.");
+    } finally {
+      setSharingFixture(false);
+    }
   };
 
   const handleStartScoringFromToss = (e) => {
@@ -396,10 +742,24 @@ export default function FixtureAndTossView({
       tossWonByTeamId,
       tossDecision
     );
+    if (liveMatch) {
+      liveSocket.publishFromLocalMatch(liveMatch, teamMap, playerMap);
+      console.log(
+        "%c[FIXTURE][TOSS_&_WS_SENT]%c",
+        FIX_BADGE.OK,
+        "",
+        {
+          matchId: liveMatch.id,
+          tournamentId: liveMatch.tournamentId,
+          status: liveMatch.status
+        }
+      );
+    }
+
     reloadAll();
     showSuccess(
       "Scoring सुरू!",
-      `${teamMap[tossWonByTeamId]?.name || "Team"} ने Toss जिंकून ${
+      `${getTeamDisplayName(teamMap[tossWonByTeamId], "", "Team")} ने Toss जिंकून ${
         tossDecision === "bat" ? "Batting" : "Bowling"
       } निवडली आहे.`
     );
@@ -409,19 +769,25 @@ export default function FixtureAndTossView({
     }
   };
 
-  // --- SUB-SECTION 06C: DELETE MATCH ---
   const handleRequestDeleteMatch = (matchId) => {
     setPendingDeleteMatchId(matchId);
   };
 
-  const handleConfirmDeleteMatch = (matchId) => {
-    deleteMatch(matchId);
+  const handleConfirmDeleteMatch = async (matchId) => {
+    const targetObj = matches.find((m) => m.id === matchId) || null;
+    const trnId = String(
+      targetObj?.tournamentId || activeTournament?.id || ""
+    ).trim();
+
+    await deleteMatch(matchId, trnId);
     setPendingDeleteMatchId("");
     reloadAll();
     showSuccess("डिलीट झाले", "सामन्याची नोंद कायमची काढून टाकली आहे.");
   };
-  // === SECTION 06: COIN FLIP, PERSIST, TOSS & DELETE HANDLERS END ===
+  // === SECTION 06: COIN FLIP, PERSIST, TOSS, SHARE & DELETE HANDLERS END ===
+  // #endregion
 
+  // #region SECTION 07: SUB-VIEW TEAM 1 / TEAM 2 PICKER
   // === SECTION 07: SUB-VIEW TEAM 1 / TEAM 2 PICKER START ===
   if (subView === "pick_team_a" || subView === "pick_team_b") {
     const isSlotA = subView === "pick_team_a";
@@ -447,16 +813,18 @@ export default function FixtureAndTossView({
         <div className="bg-slate-900 rounded-2xl p-3.5 border border-slate-800 space-y-2">
           {selectableTeamsForMatch.length > 0 ? (
             selectableTeamsForMatch.map((tm) => {
-              const isSameAsOther = tm.id === forbiddenId;
+              const tmId = tm.teamId || tm.id || tm.docId;
+              const isSameAsOther = tmId === forbiddenId;
               const isCurrentlySelected =
-                (isSlotA && tm.id === teamAId) || (!isSlotA && tm.id === teamBId);
+                (isSlotA && tmId === teamAId) || (!isSlotA && tmId === teamBId);
+              const tmDisplayName = getTeamDisplayName(tm, "", "Team");
 
               return (
                 <button
-                  key={tm.id}
+                  key={tmId}
                   type="button"
                   disabled={isSameAsOther}
-                  onClick={() => handleSelectTeamSlot(isSlotA ? "A" : "B", tm.id)}
+                  onClick={() => handleSelectTeamSlot(isSlotA ? "A" : "B", tmId)}
                   className={`w-full flex items-center justify-between gap-3 p-3 rounded-xl border text-left transition ${
                     isSameAsOther
                       ? "bg-slate-950/50 border-slate-800/60 opacity-40 cursor-not-allowed"
@@ -468,9 +836,9 @@ export default function FixtureAndTossView({
                   <div className="flex items-center gap-3 min-w-0">
                     {renderTeamLogoBadge(tm, "w-10 h-10", "text-xs")}
                     <div className="min-w-0">
-                      <div className="text-sm font-black truncate">{tm.name}</div>
+                      <div className="text-sm font-black truncate">{tmDisplayName}</div>
                       <div className="text-[11px] text-slate-400">
-                        {tm.shortName || tm.teamCode}{" "}
+                        {tm.shortName || tm.teamCode || tmId}{" "}
                         {tm.place ? `• ${tm.place}` : ""}
                       </div>
                     </div>
@@ -498,11 +866,15 @@ export default function FixtureAndTossView({
     );
   }
   // === SECTION 07: SUB-VIEW TEAM 1 / TEAM 2 PICKER END ===
+  // #endregion
 
+  // #region SECTION 08: SUB-VIEW DIGITAL TOSS & COIN FLIP
   // === SECTION 08: SUB-VIEW DIGITAL TOSS & COIN FLIP START ===
   if (subView === "toss" && tossMatch) {
-    const tA = teamMap[tossMatch.teamAId];
-    const tB = teamMap[tossMatch.teamBId];
+    const tA = resolveTeamFromMaster(tossMatch.teamAId, masterTeams, teams);
+    const tB = resolveTeamFromMaster(tossMatch.teamBId, masterTeams, teams);
+    const nameA = getTeamDisplayName(tA, tossMatch.teamAName, "Team 1");
+    const nameB = getTeamDisplayName(tB, tossMatch.teamBName, "Team 2");
     const tossMatchNo = getMatchSerialNumber(tossMatch, matches);
 
     return (
@@ -529,13 +901,12 @@ export default function FixtureAndTossView({
           onSubmit={handleStartScoringFromToss}
           className="bg-slate-900 rounded-2xl p-4 sm:p-5 border border-slate-800 space-y-4"
         >
-          {/* --- SUB-SECTION 08A: TEAMS VS BANNER --- */}
           <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-slate-800 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex flex-col items-center gap-1.5 flex-1 min-w-0">
-                {renderTeamLogoBadge(tA, "w-14 h-14", "text-sm")}
+                {renderTeamLogoBadge(tA, "w-14 h-14", "text-sm", nameA)}
                 <span className="text-xs sm:text-sm font-black text-white truncate max-w-full">
-                  {tA?.name || "Team 1"}
+                  {nameA}
                 </span>
               </div>
 
@@ -544,9 +915,9 @@ export default function FixtureAndTossView({
               </span>
 
               <div className="flex flex-col items-center gap-1.5 flex-1 min-w-0">
-                {renderTeamLogoBadge(tB, "w-14 h-14", "text-sm")}
+                {renderTeamLogoBadge(tB, "w-14 h-14", "text-sm", nameB)}
                 <span className="text-xs sm:text-sm font-black text-white truncate max-w-full">
-                  {tB?.name || "Team 2"}
+                  {nameB}
                 </span>
               </div>
             </div>
@@ -560,7 +931,6 @@ export default function FixtureAndTossView({
             </div>
           </div>
 
-          {/* --- SUB-SECTION 08B: OPTIONAL DIGITAL COIN FLIP --- */}
           <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div
@@ -592,7 +962,6 @@ export default function FixtureAndTossView({
             </button>
           </div>
 
-          {/* --- SUB-SECTION 08C: TOSS WINNER & BAT/BOWL CHOICE --- */}
           <div className="space-y-2">
             <label className="block text-xs font-black text-slate-200">
               १. Toss कोणी जिंकला? *
@@ -613,7 +982,7 @@ export default function FixtureAndTossView({
                   >
                     {renderTeamLogoBadge(tm, "w-9 h-9", "text-[11px]")}
                     <span className="text-xs sm:text-sm font-black truncate">
-                      {tm.name}
+                      {getTeamDisplayName(tm, "", "Team")}
                     </span>
                   </button>
                 );
@@ -663,11 +1032,17 @@ export default function FixtureAndTossView({
     );
   }
   // === SECTION 08: SUB-VIEW DIGITAL TOSS & COIN FLIP END ===
+  // #endregion
 
+  // #region SECTION 09: SUB-VIEW NEW / EDIT SCHEDULED MATCH FORM
   // === SECTION 09: SUB-VIEW NEW / EDIT SCHEDULED MATCH FORM START ===
   if (subView === "form") {
-    const teamA = teamMap[teamAId] || null;
-    const teamB = teamMap[teamBId] || null;
+    const teamA = teamAId
+      ? resolveTeamFromMaster(teamAId, masterTeams, teams)
+      : null;
+    const teamB = teamBId
+      ? resolveTeamFromMaster(teamBId, masterTeams, teams)
+      : null;
     const autoSeason = activeTournament?.season || "2026";
     const availableGroups = activeTournament?.groups || [];
     const assignedGroupTeamIds =
@@ -708,7 +1083,6 @@ export default function FixtureAndTossView({
         </div>
 
         <form className="bg-slate-900 rounded-2xl p-4 sm:p-5 border border-slate-800 space-y-4">
-          {/* --- SUB-SECTION 09A: MATCH META SUMMARY --- */}
           <div className="bg-slate-950 px-3.5 py-2.5 rounded-xl border border-slate-800 flex items-center justify-between gap-2 text-xs">
             <span className="font-bold text-slate-200 truncate">
               Match {previewMatchNo} •{" "}
@@ -720,7 +1094,6 @@ export default function FixtureAndTossView({
             </span>
           </div>
 
-          {/* --- SUB-SECTION 09B: CATEGORY, GROUP & MATCH TITLE --- */}
           <div className="space-y-2.5 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
             <div className="text-xs font-black text-amber-300">
               १. सामना प्रकार निवडा
@@ -815,11 +1188,14 @@ export default function FixtureAndTossView({
                         className="flex-1 px-2.5 py-1.5 rounded-xl border border-slate-700 bg-slate-900 text-xs text-white"
                       >
                         <option value="">{groupName} मध्ये संघ जोडा...</option>
-                        {tournamentTeams.map((tm) => (
-                          <option key={tm.id} value={tm.id}>
-                            {tm.name}
-                          </option>
-                        ))}
+                        {tournamentTeams.map((tm) => {
+                          const tmId = tm.teamId || tm.id || tm.docId;
+                          return (
+                            <option key={tmId} value={tmId}>
+                              {getTeamDisplayName(tm, "", "Team")}
+                            </option>
+                          );
+                        })}
                       </select>
                       <button
                         type="button"
@@ -833,7 +1209,16 @@ export default function FixtureAndTossView({
                       {groupName} संघ ({assignedGroupTeamIds.length}):{" "}
                       {assignedGroupTeamIds.length > 0
                         ? assignedGroupTeamIds
-                            .map((id) => teamMap[id]?.name)
+                            .map((id) => {
+                              const resolved = resolveTeamFromMaster(
+                                id,
+                                masterTeams,
+                                teams
+                              );
+                              return resolved
+                                ? getTeamDisplayName(resolved, "", "")
+                                : "";
+                            })
                             .filter(Boolean)
                             .join(", ")
                         : "अद्याप कोणताही संघ नाही."}
@@ -868,7 +1253,6 @@ export default function FixtureAndTossView({
             )}
           </div>
 
-          {/* --- SUB-SECTION 09C: TEAM SLOTS, VENUE, DATE, TIME, OVERS & ACTIONS --- */}
           {readyForTeamAndMatchDetails && (
             <>
               <div className="grid grid-cols-2 gap-3 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
@@ -885,7 +1269,9 @@ export default function FixtureAndTossView({
                     </div>
                   )}
                   <span className="text-xs font-black text-white truncate max-w-full">
-                    {teamA ? teamA.name : "Team 1 निवडा"}
+                    {teamA
+                      ? getTeamDisplayName(teamA, "", "Team 1")
+                      : "Team 1 निवडा"}
                   </span>
                 </button>
 
@@ -902,7 +1288,9 @@ export default function FixtureAndTossView({
                     </div>
                   )}
                   <span className="text-xs font-black text-white truncate max-w-full">
-                    {teamB ? teamB.name : "Team 2 निवडा"}
+                    {teamB
+                      ? getTeamDisplayName(teamB, "", "Team 2")
+                      : "Team 2 निवडा"}
                   </span>
                 </button>
               </div>
@@ -1079,7 +1467,9 @@ export default function FixtureAndTossView({
     );
   }
   // === SECTION 09: SUB-VIEW NEW / EDIT SCHEDULED MATCH FORM END ===
+  // #endregion
 
+  // #region SECTION 10: MAIN FIXTURE LIST HEADER & TOURNAMENT SWITCHER
   // === SECTION 10: MAIN FIXTURE LIST HEADER & TOURNAMENT SWITCHER START ===
   return (
     <div className="space-y-3.5 text-white">
@@ -1101,14 +1491,29 @@ export default function FixtureAndTossView({
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={openNewFixtureSubView}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] sm:text-sm font-black whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5 shrink-0" />
-            <span>New Match</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {tournamentMatches.length > 0 && (
+              <button
+                type="button"
+                disabled={sharingFixture}
+                onClick={handleShareFixtureImage}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-[11px] sm:text-xs font-black whitespace-nowrap cursor-pointer"
+                title="Share Fixture & Time Table Image"
+              >
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{sharingFixture ? "..." : "Share"}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openNewFixtureSubView}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 sm:px-4 sm:py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] sm:text-sm font-black whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>New Match</span>
+            </button>
+          </div>
         </div>
 
         {tournaments.length > 0 && (
@@ -1116,7 +1521,7 @@ export default function FixtureAndTossView({
             value={activeTournamentId}
             onChange={(e) => {
               setActiveTournamentId(e.target.value);
-              reloadAll();
+              reloadAll({ broadcastFixtures: true });
             }}
             className="w-full sm:w-auto px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-950 text-xs font-bold text-white"
           >
@@ -1129,14 +1534,17 @@ export default function FixtureAndTossView({
         )}
       </div>
       {/* === SECTION 10: MAIN FIXTURE LIST HEADER & TOURNAMENT SWITCHER END === */}
+      {/* #endregion */}
 
+      {/* #region SECTION 11: MATCH CARDS LIST */}
       {/* === SECTION 11: MATCH CARDS LIST (DIRECT SCORING / SCORECARD CLICK) START === */}
-      {/* मॅच कार्डवर क्लिक केल्यावर Teams ऐवजी थेट Scoring किंवा Scorecard उघडते */}
       <div className="space-y-2.5">
         {tournamentMatches.length > 0 ? (
           tournamentMatches.map((m) => {
-            const tA = teamMap[m.teamAId];
-            const tB = teamMap[m.teamBId];
+            const tA = resolveTeamFromMaster(m.teamAId, masterTeams, teams);
+            const tB = resolveTeamFromMaster(m.teamBId, masterTeams, teams);
+            const nameA = getTeamDisplayName(tA, m.teamAName, "Team 1");
+            const nameB = getTeamDisplayName(tB, m.teamBName, "Team 2");
             const matchNo = getMatchSerialNumber(m, matches);
             const currentInn =
               m.innings?.[m.activeInningsIndex || 0] || m.innings?.[0];
@@ -1146,7 +1554,6 @@ export default function FixtureAndTossView({
             const isConfirmingDelete = pendingDeleteMatchId === m.id;
             const dateTimeLabel = [m.date, m.time].filter(Boolean).join(" • ");
 
-            // --- SUB-SECTION 11A: CARD CLICK REDIRECTION (NO TEAMS VIEW) ---
             const handleOpenMatchCard = () => {
               if (isFinished) {
                 onStartScoring && onStartScoring(m.id, "scorecard");
@@ -1163,7 +1570,6 @@ export default function FixtureAndTossView({
                 onClick={handleOpenMatchCard}
                 className="bg-slate-900 hover:border-amber-400/60 rounded-2xl p-3.5 border border-slate-800 space-y-2.5 cursor-pointer transition"
               >
-                {/* --- SUB-SECTION 11B: CARD HEADER & STATUS SCORE --- */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -1210,22 +1616,23 @@ export default function FixtureAndTossView({
                   </div>
                 </div>
 
-                {/* --- SUB-SECTION 11C: TEAMS ROWS --- */}
                 <div className="space-y-1.5 pt-0.5">
-                  {[tA, tB].map((tm, idx) => (
+                  {[
+                    { tm: tA, label: nameA, slotKey: m.teamAId || "slot_a" },
+                    { tm: tB, label: nameB, slotKey: m.teamBId || "slot_b" }
+                  ].map(({ tm, label, slotKey }) => (
                     <div
-                      key={tm?.id || `slot_${idx}`}
+                      key={slotKey}
                       className="flex items-center gap-2.5 min-w-0"
                     >
-                      {renderTeamLogoBadge(tm, "w-7 h-7", "text-[10px]")}
+                      {renderTeamLogoBadge(tm, "w-7 h-7", "text-[10px]", label)}
                       <span className="text-sm font-black text-white truncate">
-                        {tm?.name || `Team ${idx + 1}`}
+                        {label}
                       </span>
                     </div>
                   ))}
                 </div>
 
-                {/* --- SUB-SECTION 11D: DELETE CONFIRMATION BAR --- */}
                 {isConfirmingDelete && (
                   <div
                     onClick={(e) => e.stopPropagation()}
@@ -1253,7 +1660,6 @@ export default function FixtureAndTossView({
                   </div>
                 )}
 
-                {/* --- SUB-SECTION 11E: CARD FOOTER ACTION BUTTONS --- */}
                 <div
                   onClick={(e) => e.stopPropagation()}
                   className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800/80 cursor-default"
@@ -1324,14 +1730,17 @@ export default function FixtureAndTossView({
             );
           })
         ) : (
+          // #region SECTION 12: EMPTY FIXTURES STATE
           // === SECTION 12: EMPTY FIXTURES STATE START ===
           <div className="bg-slate-900 rounded-2xl p-8 border border-slate-800 text-center text-xs text-slate-400">
             या स्पर्धेसाठी अद्याप कोणताही सामना तयार केलेला नाही. &ldquo;New Match&rdquo; वर क्लिक करा.
           </div>
           // === SECTION 12: EMPTY FIXTURES STATE END ===
+          // #endregion
         )}
       </div>
       {/* === SECTION 11: MATCH CARDS LIST (DIRECT SCORING / SCORECARD CLICK) END === */}
+      {/* #endregion */}
     </div>
   );
 }

@@ -1,12 +1,50 @@
 // src/services/liveBroadcastAndBackup.js
 import { formatOversFromBalls } from "./matchRulesHelper";
 
-const WS_DEFAULT_URL =
-  (typeof import.meta !== "undefined" &&
-    import.meta.env &&
-    import.meta.env.VITE_LIVE_WS_URL) ||
-  "";
+// #region SECTION 00: AUTO-SWITCH WEBSOCKET URL (.env DEV / PROD)
+// === SECTION 00: AUTO-SWITCH WEBSOCKET URL (.env DEV / PROD) START ===
+function resolveDefaultWsUrl() {
+  const env =
+    typeof import.meta !== "undefined" && import.meta.env
+      ? import.meta.env
+      : {};
 
+  const directOverride = String(env.VITE_LIVE_WS_URL || "").trim();
+  const localUrl = String(env.VITE_LOCAL_WS_URL || "").trim();
+  const prodUrl = String(env.VITE_PROD_WS_URL || "").trim();
+  const isDev = Boolean(env.DEV);
+
+  let chosenUrl = "";
+  let mode = "none";
+
+  if (directOverride) {
+    chosenUrl = directOverride;
+    mode = "override(VITE_LIVE_WS_URL)";
+  } else if (isDev) {
+    chosenUrl = localUrl || prodUrl || "";
+    mode = localUrl ? "dev(VITE_LOCAL_WS_URL)" : "dev-fallback(VITE_PROD_WS_URL)";
+  } else {
+    chosenUrl = prodUrl || localUrl || "";
+    mode = prodUrl ? "prod(VITE_PROD_WS_URL)" : "prod-fallback(VITE_LOCAL_WS_URL)";
+  }
+
+  return { chosenUrl, mode, isDev };
+}
+
+const WS_RESOLVED = resolveDefaultWsUrl();
+const WS_DEFAULT_URL = WS_RESOLVED.chosenUrl;
+// === SECTION 00: AUTO-SWITCH WEBSOCKET URL (.env DEV / PROD) END ===
+// #endregion
+
+// रंगीत कन्सोल लॉग हेल्पर (डिप्लोय केल्यावर किंवा लोकलवर लगेच ओळखण्यासाठी)
+const WS_BADGE = {
+  OK: "background:#064e3b;color:#34d399;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  INFO: "background:#0c4a6e;color:#38bdf8;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  WARN: "background:#78350f;color:#fbbf24;font-weight:bold;padding:2px 6px;border-radius:4px;",
+  ERR: "background:#7f1d1d;color:#f87171;font-weight:bold;padding:2px 6px;border-radius:4px;"
+};
+
+// #region SECTION 01: RICH + COMPACT LIVE PAYLOAD BUILDER
 // === SECTION 01: RICH + COMPACT LIVE PAYLOAD BUILDER (FROM LOCALSTORAGE / WS, ZERO FIREBASE READS) START ===
 export function buildCompactLivePayload(
   matchObj,
@@ -15,15 +53,8 @@ export function buildCompactLivePayload(
   teamsList = [],
   playersList = []
 ) {
-  console.log("[LIVE_WS_LOG][buildCompactLivePayload] start", {
-    hasMatch: Boolean(matchObj),
-    matchId: matchObj?.id || null,
-    status: matchObj?.status || null,
-    activeInningsIndex: matchObj?.activeInningsIndex
-  });
-
   if (!matchObj) {
-    console.warn("[LIVE_WS_LOG][buildCompactLivePayload] skipped - matchObj null");
+    console.warn("%c[LIVE_WS][PAYLOAD_SKIP]%c matchObj null", WS_BADGE.WARN, "");
     return null;
   }
 
@@ -37,8 +68,10 @@ export function buildCompactLivePayload(
     const firstInn = inningsList[0] || null;
     const bpo = Math.max(1, Number(matchObj.ballsPerOver || 6));
 
-    const batTeam = teamMap?.[currentInn.battingTeamId] || {};
-    const bowlTeam = teamMap?.[currentInn.bowlingTeamId] || {};
+    const batTeam =
+      teamMap?.[currentInn.battingTeamId] || teamMap?.[matchObj.teamAId] || {};
+    const bowlTeam =
+      teamMap?.[currentInn.bowlingTeamId] || teamMap?.[matchObj.teamBId] || {};
     const striker = playerMap?.[currentInn.strikerId] || null;
     const nonStriker = playerMap?.[currentInn.nonStrikerId] || null;
     const bowler = playerMap?.[currentInn.bowlerId] || null;
@@ -74,7 +107,6 @@ export function buildCompactLivePayload(
       activeIdx >= 1 && Boolean(firstInn) && !currentInn.isSuperOver;
     const target = isSecondInn ? Number(firstInn?.runs || 0) + 1 : null;
 
-    // Admin Scorecard आणि Ball-by-Ball साठी पूर्ण मॅच, इनिंग्स व खेळाडू/संघ नकाशे
     const fullMatchSnapshot = {
       ...matchObj,
       innings: inningsList
@@ -83,6 +115,7 @@ export function buildCompactLivePayload(
     const payload = {
       type: "LIVE_SCORE_UPDATE",
       matchId: matchObj.id,
+      tournamentId: matchObj.tournamentId || "",
       matchNumber: Number(matchObj.matchNumber || 1),
       matchLabel: matchObj.matchLabel || `Match ${matchObj.matchNumber || 1}`,
       tournamentName: matchObj.tournamentName || "",
@@ -137,7 +170,6 @@ export function buildCompactLivePayload(
       recentBalls,
       resultText: matchObj.resultText || "",
       winnerTeamId: matchObj.winnerTeamId || "",
-      // Admin सारखा Scorecard आणि Balls दाखवण्यासाठी अतिरिक्त फील्ड्स:
       fullMatch: fullMatchSnapshot,
       teamMap:
         Object.keys(teamMap || {}).length > 0
@@ -150,20 +182,23 @@ export function buildCompactLivePayload(
       updatedAt: new Date().toISOString()
     };
 
-    console.log("[LIVE_WS_LOG][buildCompactLivePayload] built with fullMatch", {
+    console.log("%c[LIVE_WS][PAYLOAD_BUILT]%c", WS_BADGE.OK, "", {
       matchId: payload.matchId,
-      inningsCount: inningsList.length
+      status: payload.status,
+      score: payload.score,
+      overs: payload.oversFormatted
     });
     return payload;
   } catch (err) {
-    console.error("[LIVE_WS_LOG][buildCompactLivePayload] ERROR:", err);
+    console.error("%c[LIVE_WS][PAYLOAD_ERR]%c", WS_BADGE.ERR, "", err);
     return null;
   }
 }
 // === SECTION 01: RICH + COMPACT LIVE PAYLOAD BUILDER (FROM LOCALSTORAGE / WS, ZERO FIREBASE READS) END ===
+// #endregion
 
+// #region SECTION 02: WEBSOCKET CLIENT MANAGER
 // === SECTION 02: WEBSOCKET CLIENT MANAGER (AUTO-RECONNECT + LOCALSTORAGE SOURCE) START ===
-// localStorage मधून तयार झालेला पेलोड WebSocket सर्व्हरवर पाठवतो; सर्व्हर नसल्यास शांतपणे fallback होतो
 class LiveScoreSocketClient {
   constructor(url = WS_DEFAULT_URL) {
     this.url = url;
@@ -171,15 +206,21 @@ class LiveScoreSocketClient {
     this.reconnectTimer = null;
     this.listeners = new Set();
     this.lastPayloadByMatch = {};
-    console.log("[LIVE_WS_LOG][LiveScoreSocketClient] init", {
+    this.joinedRooms = new Set();
+    console.log("%c[LIVE_WS][INIT]%c", WS_BADGE.INFO, "", {
+      autoSwitchMode: WS_RESOLVED.mode,
+      isDev: WS_RESOLVED.isDev,
       hasUrl: Boolean(this.url),
       url: this.url || "(empty - local tab/storage mode)"
     });
   }
 
   setUrl(nextUrl) {
-    console.log("[LIVE_WS_LOG][setUrl]", { prevUrl: this.url, nextUrl });
     if (!nextUrl || nextUrl === this.url) return;
+    console.log("%c[LIVE_WS][SET_URL]%c", WS_BADGE.INFO, "", {
+      prevUrl: this.url,
+      nextUrl
+    });
     this.url = nextUrl;
     this.disconnect();
     this.connect();
@@ -191,46 +232,40 @@ class LiveScoreSocketClient {
   }
 
   notifyListeners(data) {
-    console.log("[LIVE_WS_LOG][notifyListeners]", {
-      listenersCount: this.listeners.size,
-      matchId: data?.matchId || null,
-      type: data?.type || null
-    });
     this.listeners.forEach((cb) => {
       try {
         cb(data);
       } catch (e) {
-        console.error("[LIVE_WS_LOG][notifyListeners] listener error:", e);
+        console.error("%c[LIVE_WS][LISTENER_ERR]%c", WS_BADGE.ERR, "", e);
       }
     });
   }
 
   connect() {
     if (!this.url) {
-      console.log("[LIVE_WS_LOG][connect] skipped - WS URL not configured");
+      console.warn(
+        "%c[LIVE_WS][NO_URL]%c WS URL रिकामी आहे — फक्त localStorage चालेल",
+        WS_BADGE.WARN,
+        ""
+      );
       return;
     }
-    if (typeof WebSocket === "undefined") {
-      console.error("[LIVE_WS_LOG][connect] WebSocket API unavailable");
-      return;
-    }
+    if (typeof WebSocket === "undefined") return;
     if (
       this.socket &&
       (this.socket.readyState === WebSocket.OPEN ||
         this.socket.readyState === WebSocket.CONNECTING)
     ) {
-      console.log("[LIVE_WS_LOG][connect] already open/connecting", {
-        readyState: this.socket.readyState
-      });
       return;
     }
 
     try {
-      console.log("[LIVE_WS_LOG][connect] opening socket to", this.url);
+      console.log("%c[LIVE_WS][CONNECTING]%c", WS_BADGE.INFO, "", this.url);
       this.socket = new WebSocket(this.url);
 
       this.socket.onopen = () => {
-        console.log("[LIVE_WS_LOG][socket.onopen] connected to", this.url);
+        console.log("%c[LIVE_WS][CONNECTED]%c", WS_BADGE.OK, "", this.url);
+
         Object.values(this.lastPayloadByMatch).forEach((payload) => {
           this.sendRaw({
             type: "JOIN_OR_PUBLISH_MATCH",
@@ -238,26 +273,66 @@ class LiveScoreSocketClient {
             payload
           });
         });
+
+        this.joinedRooms.forEach((mId) => {
+          this.sendRaw({ type: "JOIN_LIVE_ROOM", matchId: mId });
+        });
+
+        this.sendRaw({ type: "GET_ACTIVE_MATCHES" });
       };
 
       this.socket.onmessage = (event) => {
         try {
           const parsed = JSON.parse(event.data);
-          console.log("[LIVE_WS_LOG][socket.onmessage]", parsed);
+          console.log(
+            "%c[LIVE_WS][MSG_RECEIVED]%c",
+            WS_BADGE.OK,
+            "",
+            parsed?.type || "RAW",
+            parsed?.matchId || ""
+          );
+
           if (parsed?.matchId) {
-            this.lastPayloadByMatch[parsed.matchId] = parsed.payload || parsed;
+            const pObj = parsed.payload || parsed;
+            this.lastPayloadByMatch[parsed.matchId] = pObj;
+            try {
+              localStorage.setItem(
+                `jbsc_live_latest_${parsed.matchId}`,
+                JSON.stringify(pObj)
+              );
+            } catch {
+              // ignore storage quota
+            }
           }
+
+          if (Array.isArray(parsed?.matches)) {
+            parsed.matches.forEach((mItem) => {
+              const pObj = mItem?.payload || mItem;
+              if (pObj?.matchId) {
+                this.lastPayloadByMatch[pObj.matchId] = pObj;
+                try {
+                  localStorage.setItem(
+                    `jbsc_live_latest_${pObj.matchId}`,
+                    JSON.stringify(pObj)
+                  );
+                } catch {
+                  // ignore
+                }
+              }
+            });
+          }
+
           this.notifyListeners(parsed);
         } catch (err) {
-          console.warn("[LIVE_WS_LOG][socket.onmessage] non-JSON / parse warn:", err);
+          console.warn("%c[LIVE_WS][MSG_PARSE_WARN]%c", WS_BADGE.WARN, "", err);
         }
       };
 
       this.socket.onclose = (ev) => {
-        console.warn("[LIVE_WS_LOG][socket.onclose]", {
+        console.warn("%c[LIVE_WS][CLOSED]%c", WS_BADGE.WARN, "", {
           code: ev?.code,
-          reason: ev?.reason,
-          willReconnect: Boolean(this.url)
+          reason: ev?.reason || "closed",
+          url: this.url
         });
         this.socket = null;
         if (this.url && !this.reconnectTimer) {
@@ -269,15 +344,14 @@ class LiveScoreSocketClient {
       };
 
       this.socket.onerror = (err) => {
-        console.error("[LIVE_WS_LOG][socket.onerror]", err);
+        console.error("%c[LIVE_WS][SOCKET_ERR]%c", WS_BADGE.ERR, "", err);
       };
     } catch (err) {
-      console.error("[LIVE_WS_LOG][connect] exception:", err);
+      console.error("%c[LIVE_WS][CONNECT_ERR]%c", WS_BADGE.ERR, "", err);
     }
   }
 
   disconnect() {
-    console.log("[LIVE_WS_LOG][disconnect]");
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -285,8 +359,8 @@ class LiveScoreSocketClient {
     if (this.socket) {
       try {
         this.socket.close();
-      } catch (err) {
-        console.error("[LIVE_WS_LOG][disconnect] close error:", err);
+      } catch {
+        // ignore
       }
       this.socket = null;
     }
@@ -296,29 +370,25 @@ class LiveScoreSocketClient {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       try {
         this.socket.send(JSON.stringify(obj));
-        console.log("[LIVE_WS_LOG][sendRaw] sent", {
+        console.log("%c[LIVE_WS][SENT]%c", WS_BADGE.OK, "", {
           type: obj?.type,
-          matchId: obj?.matchId
+          matchId: obj?.matchId || "ALL"
         });
         return true;
       } catch (err) {
-        console.error("[LIVE_WS_LOG][sendRaw] send failed:", err);
+        console.error("%c[LIVE_WS][SEND_ERR]%c", WS_BADGE.ERR, "", err);
         return false;
       }
     }
-    console.warn("[LIVE_WS_LOG][sendRaw] socket not OPEN", {
+    console.warn("%c[LIVE_WS][QUEUED_NOT_OPEN]%c", WS_BADGE.WARN, "", {
       readyState: this.socket?.readyState ?? null,
       type: obj?.type,
-      matchId: obj?.matchId
+      matchId: obj?.matchId || "ALL"
     });
     return false;
   }
 
-  // फक्त localStorage मधील मॅच डेटावरून तयार केलेला स्कोअर WebSocket वर पाठवणे
   publishFromLocalMatch(matchObj, teamMap = {}, playerMap = {}) {
-    console.log("[LIVE_WS_LOG][publishFromLocalMatch] called", {
-      matchId: matchObj?.id || null
-    });
     const payload = buildCompactLivePayload(matchObj, teamMap, playerMap);
     if (!payload) return null;
 
@@ -329,13 +399,8 @@ class LiveScoreSocketClient {
         `jbsc_live_latest_${payload.matchId}`,
         JSON.stringify(payload)
       );
-      console.log("[LIVE_WS_LOG][publishFromLocalMatch] saved latest local key", {
-        key: `jbsc_live_latest_${payload.matchId}`,
-        score: payload.score,
-        overs: payload.oversFormatted
-      });
     } catch (err) {
-      console.error("[LIVE_WS_LOG][publishFromLocalMatch] localStorage write error:", err);
+      console.error("%c[LIVE_WS][LOCAL_SAVE_ERR]%c", WS_BADGE.ERR, "", err);
     }
 
     if (this.url) {
@@ -352,11 +417,20 @@ class LiveScoreSocketClient {
   }
 
   joinLiveRoom(matchId) {
-    console.log("[LIVE_WS_LOG][joinLiveRoom]", { matchId, hasUrl: Boolean(this.url) });
     if (!matchId) {
-      console.warn("[LIVE_WS_LOG][joinLiveRoom] missing matchId");
+      console.warn(
+        "%c[LIVE_WS][JOIN_SKIPPED]%c matchId रिकामे आहे",
+        WS_BADGE.WARN,
+        ""
+      );
       return;
     }
+    this.joinedRooms.add(matchId);
+    console.log("%c[LIVE_WS][JOIN_ROOM]%c", WS_BADGE.INFO, "", {
+      matchId,
+      hasUrl: Boolean(this.url)
+    });
+
     if (this.url) {
       this.connect();
       this.sendRaw({ type: "JOIN_LIVE_ROOM", matchId });
@@ -365,29 +439,24 @@ class LiveScoreSocketClient {
       const cached = localStorage.getItem(`jbsc_live_latest_${matchId}`);
       if (cached) {
         const payload = JSON.parse(cached);
-        console.log("[LIVE_WS_LOG][joinLiveRoom] hydrated from localStorage", payload);
         this.notifyListeners({ matchId, payload });
-      } else {
-        console.log("[LIVE_WS_LOG][joinLiveRoom] no local cached payload yet", { matchId });
       }
     } catch (err) {
-      console.error("[LIVE_WS_LOG][joinLiveRoom] localStorage read error:", err);
+      console.error("%c[LIVE_WS][JOIN_CACHE_ERR]%c", WS_BADGE.ERR, "", err);
     }
   }
 }
 
 export const liveSocket = new LiveScoreSocketClient();
 // === SECTION 02: WEBSOCKET CLIENT MANAGER (AUTO-RECONNECT + LOCALSTORAGE SOURCE) END ===
+// #endregion
 
+// #region SECTION 03: CHECKPOINT SNAPSHOT & JSON BACKUP / RESTORE
 // === SECTION 03: CHECKPOINT SNAPSHOT & JSON BACKUP / RESTORE (CRASH & BATTERY RECOVERY) START ===
-// बॅटरी संपल्यास किंवा ब्राउझर क्रॅश झाल्यास मॅचचा संपूर्ण डेटा सेव्ह/रिस्टोअर करण्यासाठी
 const CHECKPOINT_STORAGE_KEY = "jbsc_score_checkpoints_v1";
 
 export function saveMatchCheckpoint(matchObj, reason = "checkpoint") {
-  if (!matchObj?.id) {
-    console.warn("[CHECKPOINT_LOG][saveMatchCheckpoint] skipped - no matchObj.id");
-    return null;
-  }
+  if (!matchObj?.id) return null;
   try {
     const raw = localStorage.getItem(CHECKPOINT_STORAGE_KEY);
     const map = raw ? JSON.parse(raw) : {};
@@ -399,14 +468,13 @@ export function saveMatchCheckpoint(matchObj, reason = "checkpoint") {
     };
     map[matchObj.id] = entry;
     localStorage.setItem(CHECKPOINT_STORAGE_KEY, JSON.stringify(map));
-    console.log("[CHECKPOINT_LOG][saveMatchCheckpoint] saved", {
+    console.log("%c[CHECKPOINT][SAVED]%c", WS_BADGE.OK, "", {
       matchId: matchObj.id,
-      reason,
-      savedAt: entry.savedAt
+      reason
     });
     return entry;
   } catch (err) {
-    console.error("[CHECKPOINT_LOG][saveMatchCheckpoint] ERROR:", err);
+    console.error("%c[CHECKPOINT][SAVE_ERR]%c", WS_BADGE.ERR, "", err);
     return null;
   }
 }
@@ -416,15 +484,9 @@ export function getMatchCheckpoint(matchId) {
   try {
     const raw = localStorage.getItem(CHECKPOINT_STORAGE_KEY);
     const map = raw ? JSON.parse(raw) : {};
-    const found = map?.[matchId] || null;
-    console.log("[CHECKPOINT_LOG][getMatchCheckpoint]", {
-      matchId,
-      found: Boolean(found),
-      savedAt: found?.savedAt || null
-    });
-    return found;
+    return map?.[matchId] || null;
   } catch (err) {
-    console.error("[CHECKPOINT_LOG][getMatchCheckpoint] ERROR:", err);
+    console.error("%c[CHECKPOINT][READ_ERR]%c", WS_BADGE.ERR, "", err);
     return null;
   }
 }
@@ -451,61 +513,46 @@ export function exportAllScoringBackupJson(payloadBundle = {}) {
       URL.revokeObjectURL(url);
     }
 
-    console.log("[CHECKPOINT_LOG][exportAllScoringBackupJson] exported", {
-      exportedAt: bundle.exportedAt,
+    console.log("%c[BACKUP][EXPORTED]%c", WS_BADGE.OK, "", {
       keys: Object.keys(bundle)
     });
     return jsonStr;
   } catch (err) {
-    console.error("[CHECKPOINT_LOG][exportAllScoringBackupJson] ERROR:", err);
+    console.error("%c[BACKUP][EXPORT_ERR]%c", WS_BADGE.ERR, "", err);
     return "";
   }
 }
 
 export async function parseBackupJsonFile(file) {
   if (!file || typeof file.text !== "function") {
-    const err = new Error("Invalid backup file");
-    console.error("[CHECKPOINT_LOG][parseBackupJsonFile] ERROR:", err);
-    throw err;
+    throw new Error("Invalid backup file");
   }
-  try {
-    const text = await file.text();
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object") {
-      throw new Error("Invalid JSON structure");
-    }
-    console.log("[CHECKPOINT_LOG][parseBackupJsonFile] parsed ok", {
-      keys: Object.keys(parsed)
-    });
-    return parsed;
-  } catch (err) {
-    console.error("[CHECKPOINT_LOG][parseBackupJsonFile] ERROR:", err);
-    throw err;
+  const text = await file.text();
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Invalid JSON structure");
   }
+  return parsed;
 }
 // === SECTION 03: CHECKPOINT SNAPSHOT & JSON BACKUP / RESTORE (CRASH & BATTERY RECOVERY) END ===
+// #endregion
 
+// #region SECTION 04: OPTIONAL FIREBASE MILESTONE SYNC
 // === SECTION 04: OPTIONAL FIREBASE MILESTONE SYNC (ONLY INNINGS END / MATCH END) START ===
-// पब्लिक युझर्ससाठी नाही—फक्त 1st Innings संपल्यावर किंवा Match संपल्यावर अंतिम/माइलस्टोन रेकॉर्डसाठी
 export async function syncMilestoneToFirebase(
   firestoreDb,
   matchObj,
   milestone = "match_end"
 ) {
-  console.log("[LIVE_WS_LOG][syncMilestoneToFirebase] called", {
-    hasDb: Boolean(firestoreDb),
-    matchId: matchObj?.id || null,
-    milestone
-  });
-
   if (!firestoreDb || !matchObj?.id) {
-    console.warn("[LIVE_WS_LOG][syncMilestoneToFirebase] skipped - missing db or matchId");
+    console.warn(
+      "%c[MILESTONE_FB][SKIPPED]%c missing db or matchId",
+      WS_BADGE.WARN,
+      ""
+    );
     return { skipped: true };
   }
   if (milestone !== "first_innings_end" && milestone !== "match_end") {
-    console.log("[LIVE_WS_LOG][syncMilestoneToFirebase] skipped - non-milestone", {
-      milestone
-    });
     return { skipped: true, reason: "milestone_only" };
   }
 
@@ -530,69 +577,15 @@ export async function syncMilestoneToFirebase(
       },
       { merge: true }
     );
-    console.log("[LIVE_WS_LOG][syncMilestoneToFirebase] synced ok", {
+    console.log("%c[MILESTONE_FB][SYNCED_OK]%c", WS_BADGE.OK, "", {
       matchId: matchObj.id,
       milestone
     });
     return { ok: true, milestone };
   } catch (err) {
-    console.error("[LIVE_WS_LOG][syncMilestoneToFirebase] ERROR:", err);
+    console.error("%c[MILESTONE_FB][ERROR]%c", WS_BADGE.ERR, "", err);
     return { ok: false, error: String(err?.message || err) };
   }
 }
 // === SECTION 04: OPTIONAL FIREBASE MILESTONE SYNC (ONLY INNINGS END / MATCH END) END ===
-
-// === SECTION 05: MINIMAL NODE + WS SERVER REFERENCE (IN-MEMORY LATEST STATE) START ===
-/*
-// server/liveServer.js (मोफत Node.js + ws सर्व्हर उदाहरण — पब्लिक युझर्सना थेट WS वरून लाइव्ह स्कोअर)
-import { WebSocketServer } from "ws";
-
-const PORT = process.env.PORT || 8080;
-const wss = new WebSocketServer({ port: PORT });
-const latestByMatch = new Map();
-const roomsByMatch = new Map();
-
-wss.on("connection", (ws) => {
-  ws.joinedMatchId = "";
-  console.log("[WS_SERVER] client connected");
-
-  ws.on("message", (raw) => {
-    try {
-      const msg = JSON.parse(String(raw));
-      console.log("[WS_SERVER] message:", msg?.type, msg?.matchId || "");
-
-      if (msg.type === "JOIN_LIVE_ROOM" && msg.matchId) {
-        ws.joinedMatchId = msg.matchId;
-        if (!roomsByMatch.has(msg.matchId)) roomsByMatch.set(msg.matchId, new Set());
-        roomsByMatch.get(msg.matchId).add(ws);
-
-        const cached = latestByMatch.get(msg.matchId);
-        if (cached) {
-          ws.send(JSON.stringify({ type: "LIVE_SCORE_UPDATE", matchId: msg.matchId, payload: cached }));
-        }
-      }
-
-      if ((msg.type === "PUBLISH_LIVE_SCORE" || msg.type === "JOIN_OR_PUBLISH_MATCH") && msg.matchId && msg.payload) {
-        latestByMatch.set(msg.matchId, msg.payload);
-        const set = roomsByMatch.get(msg.matchId);
-        if (set) {
-          const out = JSON.stringify({ type: "LIVE_SCORE_UPDATE", matchId: msg.matchId, payload: msg.payload });
-          set.forEach((client) => {
-            if (client.readyState === 1) client.send(out);
-          });
-        }
-      }
-    } catch (err) {
-      console.error("[WS_SERVER] message parse/handle error:", err);
-    }
-  });
-
-  ws.on("close", () => {
-    console.log("[WS_SERVER] client disconnected", ws.joinedMatchId || "");
-    if (ws.joinedMatchId && roomsByMatch.has(ws.joinedMatchId)) {
-      roomsByMatch.get(ws.joinedMatchId).delete(ws);
-    }
-  });
-});
-*/
-// === SECTION 05: MINIMAL NODE + WS SERVER REFERENCE (IN-MEMORY LATEST STATE) END ===
+// #endregion

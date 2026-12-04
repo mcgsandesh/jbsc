@@ -20,6 +20,7 @@ import {
   getMatches,
   formatOversFromBalls
 } from "../../services/scoringLocalEngine";
+import { getPlayerCropStyle } from "../../utils/playerCropHelper";
 import { showSuccess, showError } from "../../utils/alert";
 
 // === SECTION 01: STORAGE, PHOTO & GMAIL MAPPING HELPERS START ===
@@ -99,6 +100,7 @@ function resolveTargetPlayer(
         email: byMaster.email || byMaster.gmail || "",
         club: byMaster.club || byMaster.clubId || "JBSC",
         photoUrl: byMaster.photoUrl || byMaster.photo || "",
+        cropRect: byMaster.cropRect || null,
         photoZoom: Number(byMaster.photoZoom ?? 1),
         photoX: Number(byMaster.photoX ?? 0),
         photoY: Number(byMaster.photoY ?? 0)
@@ -477,9 +479,7 @@ export default function PlayerProfileView({
   );
 
   const photoSrc = getPlayerPhoto(activePlayer);
-  const pZoom = Number(activePlayer?.photoZoom ?? 1);
-  const pPosX = Number(activePlayer?.photoX ?? 0);
-  const pPosY = Number(activePlayer?.photoY ?? 0);
+  const cropStyle = getPlayerCropStyle(activePlayer);
 
   const initials =
     String(activePlayer.name || "P")
@@ -534,13 +534,10 @@ export default function PlayerProfileView({
                   src={photoSrc}
                   alt={activePlayer.name}
                   onError={() => setImgFailed(true)}
-                  style={{
-                    transform: `translate(${pPosX * 0.4}%, ${
-                      pPosY * 0.4
-                    }%) scale(${pZoom})`,
-                    transformOrigin: "center center"
-                  }}
-                  className="w-full h-full object-cover"
+                  style={cropStyle}
+                  className={`w-full h-full object-cover ${
+                    cropStyle ? "object-center" : "object-top"
+                  }`}
                 />
               </div>
             ) : (
@@ -1102,5 +1099,3 @@ export default function PlayerProfileView({
     </div>
   );
 }
-
-

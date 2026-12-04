@@ -4,6 +4,7 @@ import {
   collection,
   doc,
   addDoc,
+  setDoc,
   getDocs,
   getDoc,
   updateDoc,
@@ -11,14 +12,34 @@ import {
   query,
   orderBy,
   serverTimestamp,
-  onSnapshot, runTransaction
+  onSnapshot,
+  runTransaction
 } from "firebase/firestore";
+import {
+  normalizeClubId,
+  upsertClubMasterTeam
+} from "./teamMasterService";
 
 export const DEFAULT_INCREMENT_SLABS = [
   { upTo: 10000, step: 500 },
   { upTo: 25000, step: 1000 },
   { upTo: null, step: 2500 }
 ];
+
+// रीडेबल Auction ID तयार करतो: उदा. AUC-101, AUC-102
+async function buildNextReadableAuctionId() {
+  const snap = await getDocs(collection(db, "auctions"));
+  let maxSeq = 100;
+  snap.forEach((d) => {
+    const idStr = String(d.data()?.id || d.id || "").trim();
+    const match = idStr.match(/^AUC[-_]?(\d+)$/i);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (n > maxSeq) maxSeq = n;
+    }
+  });
+  return `AUC-${maxSeq + 1}`;
+}
 
 // दिलेल्या रकमेनुसार पुढची बोली किती ने वाढणार ते ठरवणे
 export function getBidIncrement(currentAmount, slabs = DEFAULT_INCREMENT_SLABS) {
@@ -29,7 +50,11 @@ export function getBidIncrement(currentAmount, slabs = DEFAULT_INCREMENT_SLABS) 
   });
 
   for (const slab of sorted) {
-    if (slab.upTo === null || slab.upTo === undefined || currentAmount <= Number(slab.upTo)) {
+    if (
+      slab.upTo === null ||
+      slab.upTo === undefined ||
+      currentAmount <= Number(slab.upTo)
+    ) {
       return Number(slab.step) || 500;
     }
   }
@@ -49,11 +74,17 @@ export function getMaxAllowedBid(team, auction, nextBasePrice = 0) {
   return Math.max(0, remainingPurse - reservedForOthers);
 }
 
-// नवीन ऑक्शन तयार करणे
+// नवीन ऑक्शन तयार करणे (Readable ID + clubId मॅपिंगसह)
 export async function createAuction(payload) {
-  const docRef = await addDoc(collection(db, "auctions"), {
+  const auctionId = await buildNextReadableAuctionId();
+  const cleanClubId = normalizeClubId(payload.clubId || payload.organizer || "");
+
+  const docData = {
+    id: auctionId,
     title: payload.title.trim(),
-    organizer: (payload.organizer || "JBSC").trim(),
+    organizer: (payload.organizer || cleanClubId || "JBSC").trim(),
+    clubId: cleanClubId,
+    club: cleanClubId,
     status: "draft",
     totalTeams: Number(payload.totalTeams) || 6,
     purseAmount: Number(payload.purseAmount) || 100000,
@@ -70,8 +101,10 @@ export async function createAuction(payload) {
     bidHistory: [],
     hidePurseOnPublic: Boolean(payload.hidePurseOnPublic) || false,
     createdAt: serverTimestamp()
-  });
-  return docRef.id;
+  };
+
+  await setDoc(doc(db, "auctions", auctionId), docData);
+  return auctionId;
 }
 
 // सर्व ऑक्शन्स मिळवणे
@@ -86,29 +119,73 @@ export async function updateAuction(auctionId, data) {
   await updateDoc(doc(db, "auctions", auctionId), data);
 }
 
-// संघ जोडणे (तात्पुरत्या पिनसह)
-export async function addAuctionTeam(auctionId, teamData, defaultPurse) {
+// संघ जोडणे (तात्पुरत्या पिनसह + क्लबच्या मुख्य Team Master मध्येही सेव्ह/लिंक करणे)
+export async function addAuctionTeam(
+  auctionId,
+  teamData,
+  defaultPurse,
+  auctionClubId = ""
+) {
+  const resolvedClubId = normalizeClubId(
+    teamData.clubId || teamData.club || auctionClubId
+  );
+
+  // मुख्य Team Master मध्ये संघ सेव्ह/अपडेट करा (डुप्लिकेट असल्यास आधीचा संघ वापरा)
+  const masterResult = await upsertClubMasterTeam(
+    resolvedClubId,
+    {
+      ...teamData,
+      clubId: resolvedClubId,
+      club: resolvedClubId
+    },
+    { source: "auction", preventDuplicateInClub: true, syncFirestore: true }
+  );
+
+  const canonicalTeam = masterResult?.team || teamData;
+  const masterTeamId = String(canonicalTeam?.id || teamData.id || "").trim();
+
   const randomPin =
     teamData.accessPin?.trim() ||
-    `${(teamData.shortName || "TM").toUpperCase().slice(0, 3)}-${Math.floor(
-      1000 + Math.random() * 9000
-    )}`;
+    `${(canonicalTeam.shortName || teamData.shortName || "TM")
+      .toUpperCase()
+      .slice(0, 3)}-${Math.floor(1000 + Math.random() * 9000)}`;
 
   const purse = Number(teamData.totalPurse ?? defaultPurse) || 100000;
+  const subDocId = masterTeamId || undefined;
 
-  const ref = await addDoc(collection(db, "auctions", auctionId, "teams"), {
-    name: teamData.name.trim(),
-    shortName: (teamData.shortName || teamData.name.slice(0, 2)).toUpperCase(),
-    logoUrl: (teamData.logoUrl || "").trim(),
-    ownerName: (teamData.ownerName || "").trim(),
+  const teamPayload = {
+    name: (canonicalTeam.name || teamData.name || "").trim(),
+    shortName: (
+      canonicalTeam.shortName ||
+      teamData.shortName ||
+      (teamData.name || "TM").slice(0, 2)
+    ).toUpperCase(),
+    logoUrl: (canonicalTeam.logoUrl || teamData.logoUrl || "").trim(),
+    ownerName: (teamData.ownerName || canonicalTeam.ownerName || "").trim(),
+    clubId: resolvedClubId,
+    club: resolvedClubId,
+    masterTeamId,
     accessPin: randomPin,
     accessEnabled: true,
     totalPurse: purse,
     remainingPurse: purse,
     playersCount: 0,
     createdAt: serverTimestamp()
-  });
+  };
 
+  if (subDocId) {
+    await setDoc(
+      doc(db, "auctions", auctionId, "teams", subDocId),
+      teamPayload,
+      { merge: true }
+    );
+    return subDocId;
+  }
+
+  const ref = await addDoc(
+    collection(db, "auctions", auctionId, "teams"),
+    teamPayload
+  );
   return ref.id;
 }
 
@@ -121,15 +198,18 @@ export async function deleteAuctionTeam(auctionId, teamId) {
   await deleteDoc(doc(db, "auctions", auctionId, "teams", teamId));
 }
 
-// addAuctionPlayer आणि bulkImportPlayers मध्ये हे फील्ड्स समाविष्ट करा:
 export async function addAuctionPlayer(auctionId, playerData, defaultBasePrice) {
   const ref = await addDoc(collection(db, "auctions", auctionId, "players"), {
     name: playerData.name.trim(),
+    playerId: String(playerData.playerId || "").trim(),
+    mobile: String(playerData.mobile || "").trim(),
+    gmail: String(playerData.gmail || "").trim().toLowerCase(),
     role: playerData.role || "All-rounder",
     pool: (playerData.pool || "A").trim(),
     basePrice: Number(playerData.basePrice ?? defaultBasePrice) || 2000,
     photoUrl: (playerData.photoUrl || "").trim(),
     photoBgTheme: playerData.photoBgTheme || "studio-dark",
+    ...(playerData.cropRect && { cropRect: playerData.cropRect }),
     status: "pending",
     soldPrice: null,
     soldToTeamId: null,
@@ -139,8 +219,12 @@ export async function addAuctionPlayer(auctionId, playerData, defaultBasePrice) 
   return ref.id;
 }
 
-// CSV ओळींमधून बल्क खेळाडू जोडणे: नाव,भूमिका,पूल,बेस_किंमत,फोटो_url
-export async function bulkImportPlayers(auctionId, csvText, defaultBasePrice, defaultBgTheme = "studio-dark") {
+export async function bulkImportPlayers(
+  auctionId,
+  csvText,
+  defaultBasePrice,
+  defaultBgTheme = "studio-dark"
+) {
   const lines = csvText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -160,6 +244,8 @@ export async function bulkImportPlayers(auctionId, csvText, defaultBasePrice, de
         pool: parts[2] || "A",
         basePrice: Number(parts[3]) || defaultBasePrice,
         photoUrl: parts[4] || "",
+        mobile: parts[5] || "",
+        playerId: parts[6] || "",
         photoBgTheme: defaultBgTheme
       },
       defaultBasePrice
@@ -183,14 +269,15 @@ export async function getAuctionById(auctionId) {
   return snap.exists() ? { id: snap.id, ...snap.data() } : null;
 }
 
-// संघाची माहिती / लोगो / बजेट अपडेट करणे
 export async function updateAuctionTeam(auctionId, teamId, updates) {
   await updateDoc(doc(db, "auctions", auctionId, "teams", teamId), {
     ...(updates.name !== undefined && { name: updates.name.trim() }),
     ...(updates.shortName !== undefined && {
       shortName: updates.shortName.trim().toUpperCase()
     }),
-    ...(updates.ownerName !== undefined && { ownerName: updates.ownerName.trim() }),
+    ...(updates.ownerName !== undefined && {
+      ownerName: updates.ownerName.trim()
+    }),
     ...(updates.logoUrl !== undefined && { logoUrl: updates.logoUrl.trim() }),
     ...(updates.totalPurse !== undefined && {
       totalPurse: Number(updates.totalPurse) || 0
@@ -204,10 +291,18 @@ export async function updateAuctionTeam(auctionId, teamId, updates) {
   });
 }
 
-// खेळाडूची माहिती / फोटो / बॅकग्राउंड अपडेट करणे
 export async function updateAuctionPlayer(auctionId, playerId, updates) {
   await updateDoc(doc(db, "auctions", auctionId, "players", playerId), {
     ...(updates.name !== undefined && { name: updates.name.trim() }),
+    ...(updates.playerId !== undefined && {
+      playerId: String(updates.playerId || "").trim()
+    }),
+    ...(updates.mobile !== undefined && {
+      mobile: String(updates.mobile || "").trim()
+    }),
+    ...(updates.gmail !== undefined && {
+      gmail: String(updates.gmail || "").trim().toLowerCase()
+    }),
     ...(updates.role !== undefined && { role: updates.role }),
     ...(updates.pool !== undefined && { pool: updates.pool.trim() }),
     ...(updates.basePrice !== undefined && {
@@ -217,33 +312,32 @@ export async function updateAuctionPlayer(auctionId, playerId, updates) {
     ...(updates.photoBgTheme !== undefined && {
       photoBgTheme: updates.photoBgTheme
     }),
+    ...(updates.cropRect !== undefined && { cropRect: updates.cropRect }),
     ...(updates.status !== undefined && { status: updates.status })
   });
 }
 
-
-// Live Auction डॉक्युमेंट रिअल-टाईम ऐकणे
 export function subscribeToAuction(auctionId, callback) {
   return onSnapshot(doc(db, "auctions", auctionId), (snap) => {
     callback(snap.exists() ? { id: snap.id, ...snap.data() } : null);
   });
 }
 
-// Live Teams रिअल-टाईम ऐकणे
 export function subscribeToAuctionTeams(auctionId, callback) {
   return onSnapshot(collection(db, "auctions", auctionId, "teams"), (snap) => {
     callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
   });
 }
 
-// Live Players रिअल-टाईम ऐकणे
 export function subscribeToAuctionPlayers(auctionId, callback) {
-  return onSnapshot(collection(db, "auctions", auctionId, "players"), (snap) => {
-    callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-  });
+  return onSnapshot(
+    collection(db, "auctions", auctionId, "players"),
+    (snap) => {
+      callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+    }
+  );
 }
 
-// खेळाडूला Live स्टेजवर आणणे
 export async function setLivePlayerForAuction(auctionId, player) {
   const auctionRef = doc(db, "auctions", auctionId);
   const playerRef = doc(db, "auctions", auctionId, "players", player.id);
@@ -253,16 +347,23 @@ export async function setLivePlayerForAuction(auctionId, player) {
     if (!auctionSnap.exists()) throw new Error("Auction सापडले नाही.");
     const auctionData = auctionSnap.data();
 
-    // आधीचा activePlayer असेल तर तो live वरून pending/unsold न करता तसाच ठेवणे (जर sold/unsold नसेल तर)
     if (auctionData.activePlayerId && auctionData.activePlayerId !== player.id) {
-      const prevRef = doc(db, "auctions", auctionId, "players", auctionData.activePlayerId);
+      const prevRef = doc(
+        db,
+        "auctions",
+        auctionId,
+        "players",
+        auctionData.activePlayerId
+      );
       const prevSnap = await tx.get(prevRef);
       if (prevSnap.exists() && prevSnap.data().status === "live") {
         tx.update(prevRef, { status: "pending" });
       }
     }
 
-    const baseAmount = Number(player.basePrice ?? auctionData.basePrice ?? 2000);
+    const baseAmount = Number(
+      player.basePrice ?? auctionData.basePrice ?? 2000
+    );
     tx.update(playerRef, { status: "live" });
     tx.update(auctionRef, {
       status: "live",
@@ -274,7 +375,6 @@ export async function setLivePlayerForAuction(auctionId, player) {
   });
 }
 
-// संघाची बोली (Bid) नोंदवणे (स्लॅब + Max Allowed Bid + Max Players तपासणीसह)
 export async function placeTeamBid(auctionId, teamId) {
   const auctionRef = doc(db, "auctions", auctionId);
   const teamRef = doc(db, "auctions", auctionId, "teams", teamId);
@@ -302,7 +402,9 @@ export async function placeTeamBid(auctionId, teamId) {
     const playersCount = Number(team.playersCount ?? 0);
     const maxPlayers = Number(auction.maxPlayers ?? 12);
     if (playersCount >= maxPlayers) {
-      throw new Error(`${team.name} मध्ये कमाल (${maxPlayers}) खेळाडू पूर्ण झाले आहेत.`);
+      throw new Error(
+        `${team.name} मध्ये कमाल (${maxPlayers}) खेळाडू पूर्ण झाले आहेत.`
+      );
     }
 
     const currentBid = Number(auction.currentBid ?? 0);
@@ -333,7 +435,6 @@ export async function placeTeamBid(auctionId, teamId) {
   });
 }
 
-// शेवटची बोली रद्द करणे (Undo Last Bid)
 export async function undoLastBid(auctionId) {
   const auctionRef = doc(db, "auctions", auctionId);
   await runTransaction(db, async (tx) => {
@@ -350,8 +451,12 @@ export async function undoLastBid(auctionId) {
     if (previousBid) {
       fallbackBid = Number(previousBid.amount);
     } else if (data.activePlayerId) {
-      const pSnap = await tx.get(doc(db, "auctions", auctionId, "players", data.activePlayerId));
-      fallbackBid = pSnap.exists() ? Number(pSnap.data().basePrice || data.basePrice || 2000) : Number(data.basePrice || 2000);
+      const pSnap = await tx.get(
+        doc(db, "auctions", auctionId, "players", data.activePlayerId)
+      );
+      fallbackBid = pSnap.exists()
+        ? Number(pSnap.data().basePrice || data.basePrice || 2000)
+        : Number(data.basePrice || 2000);
     }
 
     tx.update(auctionRef, {
@@ -362,7 +467,6 @@ export async function undoLastBid(auctionId) {
   });
 }
 
-// खेळाडू SOLD करणे आणि संघाचे बजेट वजा करणे
 export async function markPlayerSold(auctionId) {
   const auctionRef = doc(db, "auctions", auctionId);
   await runTransaction(db, async (tx) => {
@@ -371,11 +475,25 @@ export async function markPlayerSold(auctionId) {
     const auction = auctionSnap.data();
 
     if (!auction.activePlayerId || !auction.currentBidderTeamId) {
-      throw new Error("SOLD करण्यासाठी किमान एका संघाची बोली असणे आवश्यक आहे.");
+      throw new Error(
+        "SOLD करण्यासाठी किमान एका संघाची बोली असणे आवश्यक आहे."
+      );
     }
 
-    const playerRef = doc(db, "auctions", auctionId, "players", auction.activePlayerId);
-    const teamRef = doc(db, "auctions", auctionId, "teams", auction.currentBidderTeamId);
+    const playerRef = doc(
+      db,
+      "auctions",
+      auctionId,
+      "players",
+      auction.activePlayerId
+    );
+    const teamRef = doc(
+      db,
+      "auctions",
+      auctionId,
+      "teams",
+      auction.currentBidderTeamId
+    );
 
     const [playerSnap, teamSnap] = await Promise.all([
       tx.get(playerRef),
@@ -415,7 +533,6 @@ export async function markPlayerSold(auctionId) {
   });
 }
 
-// खेळाडू UNSOLD करणे
 export async function markPlayerUnsold(auctionId) {
   const auctionRef = doc(db, "auctions", auctionId);
   await runTransaction(db, async (tx) => {
@@ -424,7 +541,13 @@ export async function markPlayerUnsold(auctionId) {
     const auction = auctionSnap.data();
     if (!auction.activePlayerId) return;
 
-    const playerRef = doc(db, "auctions", auctionId, "players", auction.activePlayerId);
+    const playerRef = doc(
+      db,
+      "auctions",
+      auctionId,
+      "players",
+      auction.activePlayerId
+    );
     tx.update(playerRef, {
       status: "unsold",
       soldPrice: null,
@@ -441,7 +564,6 @@ export async function markPlayerUnsold(auctionId) {
   });
 }
 
-// ऑक्शन-वाईज टेम्पररी Team Representative PIN तपासणे
 export async function verifyTeamPinAccess(auctionId, enteredPin) {
   const cleanAuctionId = (auctionId || "").trim();
   const cleanPin = (enteredPin || "").trim().toUpperCase();
@@ -456,10 +578,14 @@ export async function verifyTeamPinAccess(auctionId, enteredPin) {
   }
 
   if (auction.status === "completed") {
-    throw new Error("हे ऑक्शन पूर्ण झाले आहे; तात्पुरता Team PIN बंद झाला आहे.");
+    throw new Error(
+      "हे ऑक्शन पूर्ण झाले आहे; तात्पुरता Team PIN बंद झाला आहे."
+    );
   }
 
-  const teamsSnap = await getDocs(collection(db, "auctions", cleanAuctionId, "teams"));
+  const teamsSnap = await getDocs(
+    collection(db, "auctions", cleanAuctionId, "teams")
+  );
   const matchedTeamDoc = teamsSnap.docs.find((d) => {
     const data = d.data();
     return (

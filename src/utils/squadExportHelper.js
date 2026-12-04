@@ -1,4 +1,10 @@
 // src/utils/squadExportHelper.js
+import {
+  loadImageSafe,
+  drawRoundedRect,
+  downloadCanvasAsPng,
+  shareOrDownloadCanvasImage
+} from "./canvasImageHelper";
 
 const BG_THEME_COLORS = {
   "studio-dark": ["#1e293b", "#020617"],
@@ -6,41 +12,15 @@ const BG_THEME_COLORS = {
   "clean-slate": ["#e2e8f0", "#cbd5e1"]
 };
 
-function loadImageSafe(src, fallbackSrc) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => {
-      if (!fallbackSrc || img.src === fallbackSrc) {
-        resolve(null);
-        return;
-      }
-      const fb = new Image();
-      fb.crossOrigin = "anonymous";
-      fb.onload = () => resolve(fb);
-      fb.onerror = () => resolve(null);
-      fb.src = fallbackSrc;
-    };
-    img.src = src;
-  });
+function sanitizeFileName(raw, fallback = "Team_Squad") {
+  return (
+    String(raw || fallback)
+      .replace(/[^a-zA-Z0-9\u0900-\u097F_-]+/g, "_")
+      .replace(/^_+|_+$/g, "") || fallback
+  );
 }
 
-function drawRoundedRect(ctx, x, y, w, h, r) {
-  const radius = Math.min(r, w / 2, h / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + radius, y);
-  ctx.arcTo(x + w, y, x + w, y + h, radius);
-  ctx.arcTo(x + w, y + h, x, y + h, radius);
-  ctx.arcTo(x, y + h, x, y, radius);
-  ctx.arcTo(x, y, x + w, y, radius);
-  ctx.closePath();
-}
-
-/**
- * निवडलेल्या संघाचे आकर्षक Squad Image Card (.png) तयार करून डाउनलोड करणे
- */
-export async function downloadTeamSquadImageCard({
+async function buildTeamSquadCanvas({
   auction,
   team,
   squadPlayers,
@@ -242,16 +222,31 @@ export async function downloadTeamSquadImageCard({
     height - 42
   );
 
-  const dataUrl = canvas.toDataURL("image/png");
-  const safeTeamName = (team?.name || "Team_Squad")
-    .replace(/[^a-zA-Z0-9\u0900-\u097F_-]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  const link = document.createElement("a");
-  link.download = `${safeTeamName}_Squad_Card.png`;
-  link.href = dataUrl;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  return canvas;
+}
+
+/**
+ * निवडलेल्या संघाचे Squad Image Card (.png) तयार करून डाउनलोड करणे
+ */
+export async function downloadTeamSquadImageCard(params) {
+  const canvas = await buildTeamSquadCanvas(params);
+  const safeTeamName = sanitizeFileName(params?.team?.name, "Team_Squad");
+  downloadCanvasAsPng(canvas, `${safeTeamName}_Squad_Card.png`);
+}
+
+/**
+ * निवडलेल्या संघाचे Squad Image Card (.png) थेट Share (WhatsApp/Apps) किंवा Download करणे
+ */
+export async function shareTeamSquadImageCard(params) {
+  const canvas = await buildTeamSquadCanvas(params);
+  const safeTeamName = sanitizeFileName(params?.team?.name, "Team_Squad");
+  return shareOrDownloadCanvasImage(canvas, {
+    fileName: `${safeTeamName}_Squad_Card.png`,
+    title: `${params?.team?.name || "Team"} Squad`,
+    text: `${params?.auction?.title || "Cricket Auction"} — ${
+      params?.team?.name || "Team"
+    } Squad`
+  });
 }
 
 /**
