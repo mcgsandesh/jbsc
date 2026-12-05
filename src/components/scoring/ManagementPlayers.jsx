@@ -21,14 +21,105 @@ import {
 import { showSuccess, showError } from "../../utils/alert";
 
 // ============================================================================
-// SECTION 01: CONSTANTS & IMAGE-RELATIVE CROP STYLE HELPER
+// SECTION 01: CONSTANTS & CAREER STATS / CROP HELPERS
 // ============================================================================
 const DEFAULT_CROP_RECT = { x: 15, y: 10, w: 70, h: 75 };
 
-/**
- * प्रत्यक्षात दिसणाऱ्या इमेजच्या (0..100%) सापेक्ष cropRect { x, y, w, h }
- * वरून कंटेनरमध्ये झूम व पॅन स्टाईल तयार करतो.
- */
+const EMPTY_CAREER_STATS = {
+  matches: 0,
+  innings: 0,
+  runs: 0,
+  ballsFaced: 0,
+  fours: 0,
+  sixes: 0,
+  highestScore: 0,
+  strikeRate: "",
+  wickets: 0,
+  ballsBowled: 0,
+  runsConceded: 0,
+  bestBowling: "",
+  mvpPoints: 0
+};
+
+function hasMeaningfulStats(obj = {}) {
+  if (!obj || typeof obj !== "object") return false;
+  return Boolean(
+    Number(obj.matches || 0) > 0 ||
+      Number(obj.runs || 0) > 0 ||
+      Number(obj.wickets || 0) > 0 ||
+      Number(obj.highestScore || 0) > 0 ||
+      Number(obj.ballsFaced || obj.balls || 0) > 0 ||
+      Number(obj.ballsBowled || 0) > 0 ||
+      Number(obj.runsConceded || 0) > 0 ||
+      Number(obj.fours || 0) > 0 ||
+      Number(obj.sixes || 0) > 0 ||
+      Number(obj.mvpPoints || 0) > 0 ||
+      String(obj.bestBowling || "").trim() ||
+      String(obj.strikeRate || "").trim()
+  );
+}
+
+function resolvePlayerCareerStats(pl = {}, masterPlayers = []) {
+  const matchedMaster = (masterPlayers || []).find((mp) => {
+    if (!mp) return false;
+    if (pl.masterDocId && mp.docId && pl.masterDocId === mp.docId) return true;
+    if (
+      pl.playerCode &&
+      (mp.playerId || mp.playerCode) &&
+      normalizePlayerIdCode(pl.playerCode) ===
+        normalizePlayerIdCode(mp.playerId || mp.playerCode)
+    ) {
+      return true;
+    }
+    const pMob = normalizeMobile10(pl.mobile || "");
+    const mMob = normalizeMobile10(mp.mobile || "");
+    if (pMob && mMob && pMob === mMob) return true;
+    const pName = String(pl.name || "").trim().toLowerCase();
+    const mName = String(mp.fullName || mp.name || "").trim().toLowerCase();
+    return Boolean(pName && mName && pName === mName);
+  });
+
+  const candidates = [
+    pl?.careerStats,
+    matchedMaster?.careerStats,
+    pl?.stats,
+    matchedMaster?.stats,
+    matchedMaster
+  ].filter((c) => c && typeof c === "object");
+
+  const richSource =
+    candidates.find((c) => hasMeaningfulStats(c)) ||
+    pl?.careerStats ||
+    matchedMaster?.careerStats ||
+    pl?.stats ||
+    {};
+
+  return {
+    matches: Number(richSource.matches ?? pl.matches ?? 0) || 0,
+    innings: Number(richSource.innings ?? pl.innings ?? 0) || 0,
+    runs: Number(richSource.runs ?? pl.runs ?? 0) || 0,
+    ballsFaced:
+      Number(
+        richSource.ballsFaced ?? richSource.balls ?? pl.ballsFaced ?? 0
+      ) || 0,
+    fours: Number(richSource.fours ?? pl.fours ?? 0) || 0,
+    sixes: Number(richSource.sixes ?? pl.sixes ?? 0) || 0,
+    highestScore:
+      Number(richSource.highestScore ?? pl.highestScore ?? 0) || 0,
+    strikeRate: String(
+      richSource.strikeRate ?? pl.strikeRate ?? ""
+    ).trim(),
+    wickets: Number(richSource.wickets ?? pl.wickets ?? 0) || 0,
+    ballsBowled: Number(richSource.ballsBowled ?? pl.ballsBowled ?? 0) || 0,
+    runsConceded:
+      Number(richSource.runsConceded ?? pl.runsConceded ?? 0) || 0,
+    bestBowling: String(
+      richSource.bestBowling ?? pl.bestBowling ?? ""
+    ).trim(),
+    mvpPoints: Number(richSource.mvpPoints ?? pl.mvpPoints ?? 0) || 0
+  };
+}
+
 export function getImageRelativeCropStyle(cropRect) {
   if (
     !cropRect ||
@@ -67,7 +158,6 @@ export default function ManagementPlayers({
   startIndex = 0,
   defaultClub = "JBSC",
   onOpenPlayerProfile = null,
-  onRequestCrop = null,
   onReload = null
 }) {
   // --- Player Edit Form State ---
@@ -80,6 +170,7 @@ export default function ManagementPlayers({
   const [pEditClub, setPEditClub] = useState(defaultClub || "JBSC");
   const [pEditPhotoUrl, setPEditPhotoUrl] = useState("");
   const [pEditCropRect, setPEditCropRect] = useState(DEFAULT_CROP_RECT);
+  const [pEditCareerStats, setPEditCareerStats] = useState(EMPTY_CAREER_STATS);
   const [uploadingPlayerPhoto, setUploadingPlayerPhoto] = useState(false);
 
   // --- Image-Relative Free Crop Box State ---
@@ -88,7 +179,6 @@ export default function ManagementPlayers({
   const [dragState, setDragState] = useState(null);
   const cropImgRef = useRef(null);
 
-  // --- Populate Edit Form ---
   const beginEditPlayer = (pl) => {
     setEditingPlayerKey(pl.rowKey);
     setPEditName(pl.name || "");
@@ -99,10 +189,17 @@ export default function ManagementPlayers({
     setPEditClub(normalizeClubId(pl.club, defaultClub || "JBSC"));
     setPEditPhotoUrl(pl.photoUrl || "");
     setPEditCropRect(pl.cropRect || DEFAULT_CROP_RECT);
+    setPEditCareerStats(resolvePlayerCareerStats(pl, masterPlayers));
     setCropBoxOpen(false);
   };
 
-  // --- Free Crop Box Drag & Resize Relative to Actual <img> Bounds ---
+  const updateCareerStatField = (field, rawVal, isText = false) => {
+    setPEditCareerStats((prev) => ({
+      ...prev,
+      [field]: isText ? rawVal : Math.max(0, Number(rawVal || 0) || 0)
+    }));
+  };
+
   const openFreeCropBox = () => {
     if (!pEditPhotoUrl.trim()) return;
     setDraftRect(pEditCropRect || DEFAULT_CROP_RECT);
@@ -164,7 +261,6 @@ export default function ManagementPlayers({
     );
   };
 
-  // --- Original Photo Upload (No Destructive Pre-Crop) ---
   const handlePhotoFileSelected = async (file) => {
     if (!file) return;
     setUploadingPlayerPhoto(true);
@@ -187,7 +283,6 @@ export default function ManagementPlayers({
     }
   };
 
-  // --- Save Player & Club-Merged Master Record ---
   const handleSavePlayerEdit = async (pl) => {
     const cleanName = pEditName.trim();
     if (!cleanName) {
@@ -203,6 +298,24 @@ export default function ManagementPlayers({
     const cleanClub = normalizeClubId(pEditClub, defaultClub || "JBSC");
     const cleanPhoto = pEditPhotoUrl.trim();
 
+    const normalizedStats = {
+      matches: Number(pEditCareerStats.matches || 0) || 0,
+      innings: Number(pEditCareerStats.innings || 0) || 0,
+      runs: Number(pEditCareerStats.runs || 0) || 0,
+      ballsFaced: Number(pEditCareerStats.ballsFaced || 0) || 0,
+      fours: Number(pEditCareerStats.fours || 0) || 0,
+      sixes: Number(pEditCareerStats.sixes || 0) || 0,
+      highestScore: Number(pEditCareerStats.highestScore || 0) || 0,
+      strikeRate: String(pEditCareerStats.strikeRate || "").trim(),
+      wickets: Number(pEditCareerStats.wickets || 0) || 0,
+      ballsBowled: Number(pEditCareerStats.ballsBowled || 0) || 0,
+      runsConceded: Number(pEditCareerStats.runsConceded || 0) || 0,
+      bestBowling: String(pEditCareerStats.bestBowling || "").trim(),
+      mvpPoints: Number(pEditCareerStats.mvpPoints || 0) || 0,
+      manualOverride: true,
+      updatedAt: new Date().toISOString()
+    };
+
     const cropMeta = {
       photoUrl: cleanPhoto,
       cropRect: pEditCropRect
@@ -211,6 +324,7 @@ export default function ManagementPlayers({
     const mergedClubFields = mergePlayerDataByClub(pl, cleanClub, {
       role: pEditRole,
       club: cleanClub,
+      careerStats: normalizedStats,
       ...cropMeta
     });
 
@@ -223,6 +337,12 @@ export default function ManagementPlayers({
       club: cleanClub,
       clubIds: mergedClubFields.clubIds,
       clubProfiles: mergedClubFields.clubProfiles,
+      careerStats: normalizedStats,
+      stats: normalizedStats,
+      matches: normalizedStats.matches,
+      runs: normalizedStats.runs,
+      wickets: normalizedStats.wickets,
+      mvpPoints: normalizedStats.mvpPoints,
       ...cropMeta
     };
 
@@ -268,6 +388,8 @@ export default function ManagementPlayers({
           club: cleanClub,
           clubIds: mergedClubFields.clubIds,
           clubProfiles: mergedClubFields.clubProfiles,
+          careerStats: normalizedStats,
+          stats: normalizedStats,
           ...cropMeta
         });
       } catch (err) {
@@ -277,7 +399,10 @@ export default function ManagementPlayers({
 
     setEditingPlayerKey("");
     if (typeof onReload === "function") onReload();
-    showSuccess("अपडेट झाले", `${cleanName} (${cleanClub}) ची माहिती सेव्ह झाली.`);
+    showSuccess(
+      "अपडेट झाले",
+      `${cleanName} (${cleanClub}) ची माहिती व Career Stats सेव्ह झाले.`
+    );
   };
 
   if (!players || players.length === 0) {
@@ -296,6 +421,7 @@ export default function ManagementPlayers({
       {players.map((pl, idx) => {
         const isEditing = editingPlayerKey === pl.rowKey;
         const serialNo = startIndex + idx + 1;
+        const cardStats = resolvePlayerCareerStats(pl, masterPlayers);
 
         return (
           <div
@@ -332,8 +458,9 @@ export default function ManagementPlayers({
                   </div>
                   <div className="text-[10px] text-slate-400 truncate">
                     {pl.playerCode ? `${pl.playerCode} • ` : ""}
-                    {pl.role} • {pl.club || "JBSC"}
-                    {pl.mobile ? ` • ${pl.mobile}` : ""}
+                    {pl.role} • {pl.club || "JBSC"} • {cardStats.matches}M •{" "}
+                    {cardStats.runs}R • {cardStats.wickets}W
+                    {cardStats.bestBowling ? ` (${cardStats.bestBowling})` : ""}
                   </div>
                 </div>
               </div>
@@ -436,6 +563,190 @@ export default function ManagementPlayers({
                       onChange={(e) => setPEditClub(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
                     />
+                  </div>
+                </div>
+
+                {/* Career Stats Manual Edit Box */}
+                <div className="bg-slate-900 rounded-xl p-2.5 border border-slate-800 space-y-2">
+                  <div className="text-[11px] font-black text-amber-300">
+                    Career Stats Edit (Auction मध्येही दिसतील)
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 text-[11px]">
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Matches
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.matches}
+                        onChange={(e) =>
+                          updateCareerStatField("matches", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Runs
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.runs}
+                        onChange={(e) =>
+                          updateCareerStatField("runs", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-amber-300 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Highest (HS)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.highestScore}
+                        onChange={(e) =>
+                          updateCareerStatField("highestScore", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Strike Rate
+                      </label>
+                      <input
+                        type="text"
+                        value={pEditCareerStats.strikeRate}
+                        onChange={(e) =>
+                          updateCareerStatField(
+                            "strikeRate",
+                            e.target.value,
+                            true
+                          )
+                        }
+                        placeholder="128.5"
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Wickets
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.wickets}
+                        onChange={(e) =>
+                          updateCareerStatField("wickets", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-emerald-300 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Best Bowling
+                      </label>
+                      <input
+                        type="text"
+                        value={pEditCareerStats.bestBowling}
+                        onChange={(e) =>
+                          updateCareerStatField(
+                            "bestBowling",
+                            e.target.value,
+                            true
+                          )
+                        }
+                        placeholder="3-3"
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Balls Faced
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.ballsFaced}
+                        onChange={(e) =>
+                          updateCareerStatField("ballsFaced", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        4s / 6s
+                      </label>
+                      <div className="grid grid-cols-2 gap-1">
+                        <input
+                          type="number"
+                          min={0}
+                          value={pEditCareerStats.fours}
+                          onChange={(e) =>
+                            updateCareerStatField("fours", e.target.value)
+                          }
+                          placeholder="4s"
+                          className="w-full px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          value={pEditCareerStats.sixes}
+                          onChange={(e) =>
+                            updateCareerStatField("sixes", e.target.value)
+                          }
+                          placeholder="6s"
+                          className="w-full px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Balls Bowled
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.ballsBowled}
+                        onChange={(e) =>
+                          updateCareerStatField("ballsBowled", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        Runs Conceded
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.runsConceded}
+                        onChange={(e) =>
+                          updateCareerStatField("runsConceded", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-slate-400 mb-0.5">
+                        MVP Points
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={pEditCareerStats.mvpPoints}
+                        onChange={(e) =>
+                          updateCareerStatField("mvpPoints", e.target.value)
+                        }
+                        className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-purple-300 font-mono"
+                      />
+                    </div>
                   </div>
                 </div>
 

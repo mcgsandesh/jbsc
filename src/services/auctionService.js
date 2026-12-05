@@ -19,12 +19,173 @@ import {
   normalizeClubId,
   upsertClubMasterTeam
 } from "./teamMasterService";
+import {
+  normalizeMobile10,
+  normalizePlayerIdCode
+} from "./playerMasterService";
 
 export const DEFAULT_INCREMENT_SLABS = [
   { upTo: 10000, step: 500 },
   { upTo: 25000, step: 1000 },
   { upTo: null, step: 2500 }
 ];
+
+// ============================================================================
+// SECTION 01: CAREER STATS NORMALIZER & MASTER ENRICHMENT HELPERS
+// ============================================================================
+function hasMeaningfulCareerStats(obj = {}) {
+  if (!obj || typeof obj !== "object") return false;
+  return Boolean(
+    Number(obj.matches || 0) > 0 ||
+      Number(obj.innings || 0) > 0 ||
+      Number(obj.runs || 0) > 0 ||
+      Number(obj.wickets || 0) > 0 ||
+      Number(obj.highestScore || 0) > 0 ||
+      Number(obj.ballsFaced || obj.balls || 0) > 0 ||
+      Number(obj.ballsBowled || 0) > 0 ||
+      Number(obj.runsConceded || 0) > 0 ||
+      Number(obj.fours || 0) > 0 ||
+      Number(obj.sixes || 0) > 0 ||
+      Number(obj.mvpPoints || 0) > 0 ||
+      String(obj.bestBowling || "").trim() ||
+      String(obj.strikeRate || "").trim() ||
+      String(obj.economy || obj.economyRate || "").trim()
+  );
+}
+
+export function normalizePlayerCareerStats(rawPlayer = {}, fallbackMaster = null) {
+  const sources = [
+    rawPlayer?.careerStats,
+    fallbackMaster?.careerStats,
+    rawPlayer?.stats,
+    fallbackMaster?.stats,
+    rawPlayer,
+    fallbackMaster
+  ].filter((s) => s && typeof s === "object");
+
+  const rich =
+    sources.find((s) => hasMeaningfulCareerStats(s)) ||
+    rawPlayer?.careerStats ||
+    fallbackMaster?.careerStats ||
+    {};
+
+  const matches = Number(rich.matches ?? rawPlayer?.matches ?? 0) || 0;
+  const innings = Number(rich.innings ?? rawPlayer?.innings ?? 0) || 0;
+  const runs = Number(rich.runs ?? rawPlayer?.runs ?? 0) || 0;
+  const ballsFaced =
+    Number(rich.ballsFaced ?? rich.balls ?? rawPlayer?.ballsFaced ?? 0) || 0;
+  const fours = Number(rich.fours ?? rawPlayer?.fours ?? 0) || 0;
+  const sixes = Number(rich.sixes ?? rawPlayer?.sixes ?? 0) || 0;
+  const highestScore =
+    Number(rich.highestScore ?? rawPlayer?.highestScore ?? 0) || 0;
+  const wickets = Number(rich.wickets ?? rawPlayer?.wickets ?? 0) || 0;
+  const ballsBowled =
+    Number(rich.ballsBowled ?? rawPlayer?.ballsBowled ?? 0) || 0;
+  const runsConceded =
+    Number(rich.runsConceded ?? rawPlayer?.runsConceded ?? 0) || 0;
+  const bestBowling = String(
+    rich.bestBowling ?? rawPlayer?.bestBowling ?? ""
+  ).trim();
+  const mvpPoints =
+    Number(rich.mvpPoints ?? rawPlayer?.mvpPoints ?? 0) || 0;
+
+  const computedSr =
+    ballsFaced > 0 ? ((runs / ballsFaced) * 100).toFixed(1) : "";
+  const strikeRate = String(
+    rich.strikeRate ?? rawPlayer?.strikeRate ?? computedSr
+  ).trim();
+
+  const computedEco =
+    ballsBowled > 0 ? (runsConceded / (ballsBowled / 6)).toFixed(2) : "";
+  const economy = String(
+    rich.economy ?? rich.economyRate ?? rawPlayer?.economy ?? computedEco
+  ).trim();
+
+  return {
+    matches,
+    innings,
+    runs,
+    ballsFaced,
+    fours,
+    sixes,
+    highestScore,
+    strikeRate,
+    wickets,
+    ballsBowled,
+    runsConceded,
+    economy,
+    bestBowling,
+    mvpPoints
+  };
+}
+
+function buildMasterLookupMap(masterDocs = []) {
+  const byCode = new Map();
+  const byMobile = new Map();
+  const byName = new Map();
+
+  (Array.isArray(masterDocs) ? masterDocs : []).forEach((m) => {
+    if (!m || typeof m !== "object") return;
+    const code = normalizePlayerIdCode(m.playerId || m.playerCode || "");
+    const mob = normalizeMobile10(m.mobile || "");
+    const nm = String(m.fullName || m.name || "")
+      .trim()
+      .toLowerCase();
+
+    if (code && !byCode.has(code)) byCode.set(code, m);
+    if (mob && !byMobile.has(mob)) byMobile.set(mob, m);
+    if (nm && !byName.has(nm)) byName.set(nm, m);
+  });
+
+  return { byCode, byMobile, byName };
+}
+
+function findMatchingMasterDoc(playerObj = {}, lookup = null) {
+  if (!lookup) return null;
+  const code = normalizePlayerIdCode(
+    playerObj?.playerId || playerObj?.playerCode || ""
+  );
+  if (code && lookup.byCode.has(code)) return lookup.byCode.get(code);
+
+  const mob = normalizeMobile10(playerObj?.mobile || "");
+  if (mob && lookup.byMobile.has(mob)) return lookup.byMobile.get(mob);
+
+  const nm = String(playerObj?.name || playerObj?.fullName || "")
+    .trim()
+    .toLowerCase();
+  if (nm && lookup.byName.has(nm)) return lookup.byName.get(nm);
+
+  return null;
+}
+
+function enrichAuctionPlayerWithStats(playerObj = {}, masterDoc = null) {
+  const careerStats = normalizePlayerCareerStats(playerObj, masterDoc);
+  const resolvedPhoto =
+    String(playerObj?.photoUrl || "").trim() ||
+    String(masterDoc?.photoUrl || "").trim();
+  const resolvedCrop = playerObj?.cropRect || masterDoc?.cropRect || null;
+
+  return {
+    ...playerObj,
+    playerId:
+      String(playerObj?.playerId || "").trim() ||
+      String(masterDoc?.playerId || masterDoc?.playerCode || "").trim(),
+    ...(resolvedPhoto && { photoUrl: resolvedPhoto }),
+    ...(resolvedCrop && { cropRect: resolvedCrop }),
+    careerStats,
+    stats: careerStats
+  };
+}
+
+async function fetchMasterPlayersLookupSafe() {
+  try {
+    const snap = await getDocs(collection(db, "master_players"));
+    const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    return buildMasterLookupMap(rows);
+  } catch {
+    return null;
+  }
+}
 
 // रीडेबल Auction ID तयार करतो: उदा. AUC-101, AUC-102
 async function buildNextReadableAuctionId() {
@@ -130,7 +291,6 @@ export async function addAuctionTeam(
     teamData.clubId || teamData.club || auctionClubId
   );
 
-  // मुख्य Team Master मध्ये संघ सेव्ह/अपडेट करा (डुप्लिकेट असल्यास आधीचा संघ वापरा)
   const masterResult = await upsertClubMasterTeam(
     resolvedClubId,
     {
@@ -199,6 +359,7 @@ export async function deleteAuctionTeam(auctionId, teamId) {
 }
 
 export async function addAuctionPlayer(auctionId, playerData, defaultBasePrice) {
+  const careerStats = normalizePlayerCareerStats(playerData);
   const ref = await addDoc(collection(db, "auctions", auctionId, "players"), {
     name: playerData.name.trim(),
     playerId: String(playerData.playerId || "").trim(),
@@ -210,6 +371,8 @@ export async function addAuctionPlayer(auctionId, playerData, defaultBasePrice) 
     photoUrl: (playerData.photoUrl || "").trim(),
     photoBgTheme: playerData.photoBgTheme || "studio-dark",
     ...(playerData.cropRect && { cropRect: playerData.cropRect }),
+    careerStats,
+    stats: careerStats,
     status: "pending",
     soldPrice: null,
     soldToTeamId: null,
@@ -256,8 +419,13 @@ export async function bulkImportPlayers(
 }
 
 export async function getAuctionPlayers(auctionId) {
+  const lookup = await fetchMasterPlayersLookupSafe();
   const snap = await getDocs(collection(db, "auctions", auctionId, "players"));
-  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  return snap.docs.map((d) => {
+    const raw = { id: d.id, ...d.data() };
+    const masterDoc = findMatchingMasterDoc(raw, lookup);
+    return enrichAuctionPlayerWithStats(raw, masterDoc);
+  });
 }
 
 export async function deleteAuctionPlayer(auctionId, playerId) {
@@ -292,6 +460,11 @@ export async function updateAuctionTeam(auctionId, teamId, updates) {
 }
 
 export async function updateAuctionPlayer(auctionId, playerId, updates) {
+  const careerStats =
+    updates.careerStats || updates.stats
+      ? normalizePlayerCareerStats(updates)
+      : null;
+
   await updateDoc(doc(db, "auctions", auctionId, "players", playerId), {
     ...(updates.name !== undefined && { name: updates.name.trim() }),
     ...(updates.playerId !== undefined && {
@@ -313,7 +486,8 @@ export async function updateAuctionPlayer(auctionId, playerId, updates) {
       photoBgTheme: updates.photoBgTheme
     }),
     ...(updates.cropRect !== undefined && { cropRect: updates.cropRect }),
-    ...(updates.status !== undefined && { status: updates.status })
+    ...(updates.status !== undefined && { status: updates.status }),
+    ...(careerStats && { careerStats, stats: careerStats })
   });
 }
 
@@ -330,10 +504,20 @@ export function subscribeToAuctionTeams(auctionId, callback) {
 }
 
 export function subscribeToAuctionPlayers(auctionId, callback) {
+  let cachedLookup = null;
+  fetchMasterPlayersLookupSafe().then((lk) => {
+    cachedLookup = lk;
+  });
+
   return onSnapshot(
     collection(db, "auctions", auctionId, "players"),
     (snap) => {
-      callback(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      const list = snap.docs.map((d) => {
+        const raw = { id: d.id, ...d.data() };
+        const masterDoc = findMatchingMasterDoc(raw, cachedLookup);
+        return enrichAuctionPlayerWithStats(raw, masterDoc);
+      });
+      callback(list);
     }
   );
 }

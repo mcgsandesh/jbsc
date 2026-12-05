@@ -1,7 +1,8 @@
 // src/components/auction/AuctionStageDisplayView.jsx
-import React from "react";
+import React, { useMemo } from "react";
 import { Gavel } from "lucide-react";
 import { StagePlayerPhoto } from "./LiveAuctionStage";
+import { getDisplayCareerStats } from "./AuctionStageControlView";
 
 // ============================================================================
 // SECTION 01: CONSTANTS
@@ -35,6 +36,11 @@ export default function AuctionStageDisplayView({
     PLAYER_BG_STYLES["studio-dark"];
 
   const cleanBgUrl = String(stageBgUrl || "").trim();
+
+  const activeStats = useMemo(
+    () => getDisplayCareerStats(activePlayer || {}),
+    [activePlayer]
+  );
 
   return (
     <div className="relative overflow-hidden bg-slate-950 rounded-3xl p-5 sm:p-8 border-2 border-amber-500/40 shadow-2xl">
@@ -146,25 +152,25 @@ export default function AuctionStageDisplayView({
                 <div className="bg-slate-950/85 backdrop-blur-xs rounded-2xl p-3 border border-slate-800">
                   <div className="text-[11px] text-slate-400">सामने (Matches)</div>
                   <div className="text-lg font-black text-white mt-0.5">
-                    {activePlayer.matches ?? "-"}
+                    {activeStats.matches}
                   </div>
                 </div>
                 <div className="bg-slate-950/85 backdrop-blur-xs rounded-2xl p-3 border border-slate-800">
                   <div className="text-[11px] text-slate-400">धावा (Runs)</div>
                   <div className="text-lg font-black text-amber-400 mt-0.5">
-                    {activePlayer.runs ?? "-"}
+                    {activeStats.runs}
                   </div>
                 </div>
                 <div className="bg-slate-950/85 backdrop-blur-xs rounded-2xl p-3 border border-slate-800">
                   <div className="text-[11px] text-slate-400">बळी (Wickets)</div>
                   <div className="text-lg font-black text-emerald-400 mt-0.5">
-                    {activePlayer.wickets ?? "-"}
+                    {activeStats.wickets}
                   </div>
                 </div>
                 <div className="bg-slate-950/85 backdrop-blur-xs rounded-2xl p-3 border border-slate-800">
                   <div className="text-[11px] text-slate-400">स्ट्राईक रेट</div>
                   <div className="text-lg font-black text-sky-400 mt-0.5">
-                    {activePlayer.strikeRate ?? "-"}
+                    {activeStats.srOrEco}
                   </div>
                 </div>
               </div>

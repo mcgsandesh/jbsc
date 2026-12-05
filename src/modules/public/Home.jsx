@@ -18,9 +18,7 @@ import {
 } from "lucide-react";
 import { getAllEvents } from "../../services/eventService";
 import { showSuccess } from "../../utils/alert";
-import Boxt20Splash from "../../components/common/Boxt20Splash";
 import LiveDrawBanner from "../../components/common/LiveDrawBanner";
-import NotificationButton from "../../components/common/NotificationButton";
 
 
 export default function Home() {
@@ -157,8 +155,6 @@ export default function Home() {
   ];
 
   return (
-    <> <Boxt20Splash />
-
     <div className="w-full font-sans pb-16 selection:bg-orange-500 selection:text-white">
       
       {/* 1. Hero Section */}
@@ -575,6 +571,5 @@ export default function Home() {
       </footer>
 
     </div>
-    </>
   );
 }

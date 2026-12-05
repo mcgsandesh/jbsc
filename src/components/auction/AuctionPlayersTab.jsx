@@ -9,7 +9,11 @@ import {
   Image as ImageIcon,
   AlertCircle,
   X,
-  RefreshCw
+  RefreshCw,
+  GripVertical,
+  FolderPlus,
+  CheckSquare,
+  Square
 } from "lucide-react";
 import {
   addAuctionPlayer,
@@ -36,6 +40,13 @@ const PLAYER_BG_STYLES = {
   "clean-slate":
     "bg-gradient-to-b from-slate-200 via-slate-100 to-white border-slate-300"
 };
+
+function cleanPoolName(raw = "") {
+  return String(raw || "")
+    .trim()
+    .replace(/^pool\s+/i, "")
+    .trim();
+}
 
 function extractRowValue(row, keys) {
   if (!row || typeof row !== "object") return "";
@@ -106,6 +117,15 @@ export default function AuctionPlayersTab({
   const [showBulkBox, setShowBulkBox] = useState(false);
   const [onlyMissingId, setOnlyMissingId] = useState(false);
 
+  // --- Pools, Drag-and-Drop & Multi-Select State ---
+  const [customPools, setCustomPools] = useState(["A", "B"]);
+  const [newPoolInput, setNewPoolInput] = useState("");
+  const [activePoolFilter, setActivePoolFilter] = useState("ALL");
+  const [selectedPlayerIds, setSelectedPlayerIds] = useState([]);
+  const [draggedPlayerId, setDraggedPlayerId] = useState("");
+  const [dragOverPool, setDragOverPool] = useState("");
+  const [movingPool, setMovingPool] = useState(false);
+
   // --- 1-Click Event Import & Master Sync State ---
   const [selectedImportEventTitle, setSelectedImportEventTitle] = useState(
     events[0]?.title || ""
@@ -113,7 +133,7 @@ export default function AuctionPlayersTab({
   const [importingFromEvent, setImportingFromEvent] = useState(false);
   const [syncingMaster, setSyncingMaster] = useState(false);
 
-  // --- Inline Row Edit State (फक्त ज्या खेळाडूवर Edit दाबले त्याच्याखालीच उघडेल) ---
+  // --- Inline Row Edit State ---
   const [editingPlayerId, setEditingPlayerId] = useState(null);
   const [playerName, setPlayerName] = useState("");
   const [playerCodeId, setPlayerCodeId] = useState("");
@@ -141,7 +161,28 @@ export default function AuctionPlayersTab({
   // --- Bulk CSV State ---
   const [csvText, setCsvText] = useState("");
 
-  // --- Missing ID Count & Filtered Players ---
+  // --- Derived Pools & Counts ---
+  const allPools = useMemo(() => {
+    const set = new Set(["A", ...customPools]);
+    players.forEach((p) => {
+      const cleaned = cleanPoolName(p.pool || "A");
+      if (cleaned) set.add(cleaned);
+    });
+    return Array.from(set);
+  }, [players, customPools]);
+
+  const poolCountsMap = useMemo(() => {
+    const counts = {};
+    allPools.forEach((pool) => {
+      counts[pool] = 0;
+    });
+    players.forEach((p) => {
+      const cleaned = cleanPoolName(p.pool || "A") || "A";
+      counts[cleaned] = (counts[cleaned] || 0) + 1;
+    });
+    return counts;
+  }, [players, allPools]);
+
   const missingIdCount = useMemo(
     () => players.filter((p) => !String(p.playerId || "").trim()).length,
     [players]
@@ -150,17 +191,87 @@ export default function AuctionPlayersTab({
   const filteredPlayers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return players.filter((p) => {
+      const pPool = cleanPoolName(p.pool || "A") || "A";
+      if (activePoolFilter !== "ALL" && pPool !== activePoolFilter) return false;
       if (onlyMissingId && String(p.playerId || "").trim()) return false;
       if (!q) return true;
       return (
         (p.name || "").toLowerCase().includes(q) ||
         (p.role || "").toLowerCase().includes(q) ||
-        (p.pool || "").toLowerCase().includes(q) ||
+        pPool.toLowerCase().includes(q) ||
         (p.playerId || "").toLowerCase().includes(q) ||
         (p.mobile || "").toLowerCase().includes(q)
       );
     });
-  }, [players, searchQuery, onlyMissingId]);
+  }, [players, searchQuery, onlyMissingId, activePoolFilter]);
+
+  const handleCreatePool = (e) => {
+    e?.preventDefault?.();
+    const cleaned = cleanPoolName(newPoolInput);
+    if (!cleaned) {
+      showError("Pool नाव टाका", "उदा. B, C किंवा Icon असे Pool नाव लिहा.");
+      return;
+    }
+    setCustomPools((prev) =>
+      prev.includes(cleaned) ? prev : [...prev, cleaned]
+    );
+    setNewPoolInput("");
+    setNewPool(cleaned);
+    showSuccess("Pool तयार झाला", `Pool ${cleaned} उपलब्ध केला आहे.`);
+  };
+
+  const assignPlayersToPool = async (playerIds = [], targetPool = "") => {
+    const cleanTarget = cleanPoolName(targetPool);
+    const ids = Array.from(new Set((playerIds || []).filter(Boolean)));
+    if (!auction?.id || !cleanTarget || ids.length === 0) return;
+
+    setMovingPool(true);
+    try {
+      let changed = 0;
+      for (const pid of ids) {
+        const plObj = players.find((x) => x.id === pid);
+        const currentP = cleanPoolName(plObj?.pool || "A") || "A";
+        if (currentP === cleanTarget) continue;
+        await updateAuctionPlayer(auction.id, pid, { pool: cleanTarget });
+        changed++;
+      }
+
+      setSelectedPlayerIds([]);
+      setDraggedPlayerId("");
+      setDragOverPool("");
+      await onReload();
+      showSuccess(
+        "Pool अपडेट झाला",
+        `${changed > 0 ? changed : ids.length} खेळाडू Pool ${cleanTarget} मध्ये हलवले.`
+      );
+    } catch (err) {
+      showError("Pool बदलता आला नाही", err.message || "त्रुटी आली.");
+    } finally {
+      setMovingPool(false);
+    }
+  };
+
+  const toggleSelectPlayer = (pid) => {
+    setSelectedPlayerIds((prev) =>
+      prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid]
+    );
+  };
+
+  const toggleSelectAllFiltered = () => {
+    const visibleIds = filteredPlayers.map((p) => p.id);
+    const allSelected =
+      visibleIds.length > 0 &&
+      visibleIds.every((id) => selectedPlayerIds.includes(id));
+    if (allSelected) {
+      setSelectedPlayerIds((prev) =>
+        prev.filter((id) => !visibleIds.includes(id))
+      );
+    } else {
+      setSelectedPlayerIds((prev) =>
+        Array.from(new Set([...prev, ...visibleIds]))
+      );
+    }
+  };
 
   const cancelRowEdit = () => {
     setEditingPlayerId(null);
@@ -186,7 +297,7 @@ export default function AuctionPlayersTab({
     setPlayerName(player.name || "");
     setPlayerCodeId(player.playerId || "");
     setPlayerRole(player.role || "All-rounder");
-    setPlayerPool(player.pool || "A");
+    setPlayerPool(cleanPoolName(player.pool || "A") || "A");
     setPlayerBase(player.basePrice ?? "");
     setPlayerMobile(player.mobile || "");
     setPlayerPhotoUrl(player.photoUrl || "");
@@ -225,6 +336,7 @@ export default function AuctionPlayersTab({
       const finalPhoto = playerPhotoUrl.trim() || dummyPlayerPhoto;
       const cleanMob = normalizeMobile10(playerMobile);
       const cleanCodeId = normalizePlayerIdCode(playerCodeId);
+      const cleanPool = cleanPoolName(playerPool) || "A";
 
       let masterCropRect = null;
       if (cleanMob.length === 10) {
@@ -240,7 +352,7 @@ export default function AuctionPlayersTab({
         name: playerName,
         playerId: cleanCodeId,
         role: playerRole,
-        pool: playerPool,
+        pool: cleanPool,
         basePrice: baseVal,
         mobile: cleanMob,
         photoUrl: finalPhoto,
@@ -287,6 +399,7 @@ export default function AuctionPlayersTab({
       const finalPhoto = newPhotoUrl.trim() || dummyPlayerPhoto;
       const cleanMob = normalizeMobile10(newMobile);
       const cleanCodeId = normalizePlayerIdCode(newCodeId);
+      const cleanPool = cleanPoolName(newPool) || "A";
 
       let masterCropRect = null;
       if (cleanMob.length === 10) {
@@ -304,7 +417,7 @@ export default function AuctionPlayersTab({
           name: newName,
           playerId: cleanCodeId,
           role: newRole,
-          pool: newPool,
+          pool: cleanPool,
           basePrice: baseVal,
           mobile: cleanMob,
           photoUrl: finalPhoto,
@@ -317,7 +430,7 @@ export default function AuctionPlayersTab({
       setNewName("");
       setNewCodeId("");
       setNewRole("All-rounder");
-      setNewPool("A");
+      setNewPool(cleanPool);
       setNewBase("");
       setNewMobile("");
       setNewPhotoUrl("");
@@ -348,7 +461,7 @@ export default function AuctionPlayersTab({
         {
           name: parts[0],
           role: parts[1] || "All-rounder",
-          pool: parts[2] || "A",
+          pool: cleanPoolName(parts[2] || "A") || "A",
           basePrice: Number(parts[3]) || auction?.basePrice || 2000,
           photoUrl: parts[4] || dummyPlayerPhoto,
           mobile: normalizeMobile10(parts[5] || ""),
@@ -366,7 +479,6 @@ export default function AuctionPlayersTab({
     showSuccess("बल्क इम्पोर्ट पूर्ण", `${imported} खेळाडू जोडले गेले.`);
   };
 
-  // --- Sync Existing Auction Players with Master (cropRect, photoUrl & playerId) ---
   const handleSyncFromMaster = async () => {
     if (!auction?.id || !players.length) return;
     setSyncingMaster(true);
@@ -415,7 +527,6 @@ export default function AuctionPlayersTab({
     }
   };
 
-  // --- 1-Click Event Import (New + Existing Sync) ---
   const handleOneClickEventImport = async () => {
     const targetEvent = selectedImportEventTitle || events[0]?.title || "";
     if (!auction?.id || !targetEvent) {
@@ -681,6 +792,136 @@ export default function AuctionPlayersTab({
       </div>
 
       {/* ====================================================================
+          SECTION 03B: EASY POOL CREATOR, DRAG-DROP ZONES & MULTI-SELECT BAR
+         ==================================================================== */}
+      <div className="bg-slate-50 rounded-2xl p-3 border border-slate-200 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setActivePoolFilter("ALL")}
+              className={`px-2.5 py-1 rounded-xl text-[11px] font-black cursor-pointer border ${
+                activePoolFilter === "ALL"
+                  ? "bg-slate-900 text-white border-slate-900"
+                  : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
+              }`}
+            >
+              All Pools ({players.length})
+            </button>
+
+            {allPools.map((pool) => {
+              const isDropTarget = dragOverPool === pool;
+              const isFilterActive = activePoolFilter === pool;
+              return (
+                <button
+                  key={pool}
+                  type="button"
+                  onClick={() =>
+                    setActivePoolFilter((prev) => (prev === pool ? "ALL" : pool))
+                  }
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverPool !== pool) setDragOverPool(pool);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverPool === pool) setDragOverPool("");
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const droppedId =
+                      e.dataTransfer.getData("text/plain") || draggedPlayerId;
+                    if (droppedId) {
+                      assignPlayersToPool([droppedId], pool);
+                    } else if (selectedPlayerIds.length > 0) {
+                      assignPlayersToPool(selectedPlayerIds, pool);
+                    }
+                    setDragOverPool("");
+                  }}
+                  className={`px-3 py-1 rounded-xl text-[11px] font-black cursor-pointer border transition ${
+                    isDropTarget
+                      ? "bg-amber-400 text-slate-950 border-amber-500 scale-105 shadow-sm"
+                      : isFilterActive
+                      ? "bg-orange-600 text-white border-orange-600"
+                      : "bg-white text-slate-800 border-dashed border-slate-300 hover:border-orange-400"
+                  }`}
+                  title={`खेळाडू ड्रॅग करून Pool ${pool} मध्ये टाका किंवा क्लिक करून फिल्टर करा`}
+                >
+                  Pool {pool} ({poolCountsMap[pool] || 0})
+                </button>
+              );
+            })}
+          </div>
+
+          <form
+            onSubmit={handleCreatePool}
+            className="flex items-center gap-1.5"
+          >
+            <input
+              type="text"
+              value={newPoolInput}
+              onChange={(e) => setNewPoolInput(e.target.value)}
+              placeholder="नवीन Pool (उदा. B / C)"
+              className="w-32 sm:w-36 px-2.5 py-1 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-900"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black cursor-pointer shrink-0"
+            >
+              <FolderPlus className="w-3.5 h-3.5 text-amber-400" />
+              <span>+ Pool</span>
+            </button>
+          </form>
+        </div>
+
+        {/* Multi-Select Action Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 text-xs">
+          <button
+            type="button"
+            onClick={toggleSelectAllFiltered}
+            className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
+          >
+            {filteredPlayers.length > 0 &&
+            filteredPlayers.every((p) => selectedPlayerIds.includes(p.id)) ? (
+              <CheckSquare className="w-4 h-4 text-orange-600" />
+            ) : (
+              <Square className="w-4 h-4 text-slate-400" />
+            )}
+            <span>
+              {selectedPlayerIds.length > 0
+                ? `${selectedPlayerIds.length} खेळाडू निवडले`
+                : "अनेक खेळाडू सिलेक्ट करा किंवा ड्रॅग करून Pool मध्ये टाका"}
+            </span>
+          </button>
+
+          {selectedPlayerIds.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-slate-600">
+                Move to:
+              </span>
+              {allPools.map((pool) => (
+                <button
+                  key={pool}
+                  type="button"
+                  disabled={movingPool}
+                  onClick={() => assignPlayersToPool(selectedPlayerIds, pool)}
+                  className="px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white text-[11px] font-black cursor-pointer"
+                >
+                  Pool {pool}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setSelectedPlayerIds([])}
+                className="px-2 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 text-[11px] font-bold cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* ====================================================================
           SECTION 04: 1-CLICK EVENT IMPORT BOX
          ==================================================================== */}
       {showEventImportBox && (
@@ -788,11 +1029,17 @@ export default function AuctionPlayersTab({
 
             <input
               type="text"
+              list="auction-pool-options"
               value={newPool}
               onChange={(e) => setNewPool(e.target.value)}
               placeholder="Pool (A/B/Icon)"
               className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm"
             />
+            <datalist id="auction-pool-options">
+              {allPools.map((pl) => (
+                <option key={pl} value={pl} />
+              ))}
+            </datalist>
 
             <input
               type="number"
@@ -886,24 +1133,60 @@ export default function AuctionPlayersTab({
       )}
 
       {/* ====================================================================
-          SECTION 07: PLAYERS LIST WITH INLINE EDIT RIGHT BELOW THE ROW
+          SECTION 07: PLAYERS LIST WITH DRAG-DROP, CHECKBOX & INLINE EDIT
          ==================================================================== */}
       <div className="space-y-2">
         {filteredPlayers.map((p) => {
           const isEditingThisRow = editingPlayerId === p.id;
+          const isChecked = selectedPlayerIds.includes(p.id);
+          const isDragging = draggedPlayerId === p.id;
+          const currentPoolLabel = cleanPoolName(p.pool || "A") || "A";
 
           return (
             <div
               key={p.id}
+              draggable={!isEditingThisRow}
+              onDragStart={(e) => {
+                setDraggedPlayerId(p.id);
+                e.dataTransfer.setData("text/plain", p.id);
+              }}
+              onDragEnd={() => {
+                setDraggedPlayerId("");
+                setDragOverPool("");
+              }}
               className={`rounded-2xl border transition ${
-                isEditingThisRow
+                isDragging
+                  ? "opacity-60 border-amber-400 bg-amber-50"
+                  : isEditingThisRow
                   ? "border-orange-400 bg-orange-50/40 shadow-sm"
+                  : isChecked
+                  ? "border-orange-300 bg-orange-50/25"
                   : "border-slate-200 bg-white"
               }`}
             >
               {/* Player Summary Row */}
-              <div className="flex items-center justify-between gap-3 p-2.5 text-xs">
-                <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center justify-between gap-2.5 p-2.5 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => toggleSelectPlayer(p.id)}
+                    className="p-1 text-slate-500 hover:text-orange-600 cursor-pointer shrink-0"
+                    title="निवडा"
+                  >
+                    {isChecked ? (
+                      <CheckSquare className="w-4 h-4 text-orange-600" />
+                    ) : (
+                      <Square className="w-4 h-4 text-slate-400" />
+                    )}
+                  </button>
+
+                  <span
+                    className="text-slate-400 hover:text-slate-700 cursor-grab active:cursor-grabbing shrink-0"
+                    title="ओढून वरच्या Pool वर सोडा"
+                  >
+                    <GripVertical className="w-4 h-4" />
+                  </span>
+
                   <StagePlayerPhoto
                     player={p}
                     dummyPlayerPhoto={dummyPlayerPhoto}
@@ -928,10 +1211,14 @@ export default function AuctionPlayersTab({
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-slate-500">
-                      {p.role} • Pool {p.pool} • ₹
-                      {Number(p.basePrice || 0).toLocaleString()}
-                      {p.mobile ? ` • ${p.mobile}` : ""}
+                    <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
+                      <span>{p.role}</span>
+                      <span>•</span>
+                      <span className="font-bold text-slate-700">
+                        Pool {currentPoolLabel}
+                      </span>
+                      <span>• ₹{Number(p.basePrice || 0).toLocaleString()}</span>
+                      {p.mobile ? <span>• {p.mobile}</span> : null}
                     </div>
                   </div>
                 </div>
@@ -1011,6 +1298,7 @@ export default function AuctionPlayersTab({
 
                     <input
                       type="text"
+                      list="auction-pool-options"
                       value={playerPool}
                       onChange={(e) => setPlayerPool(e.target.value)}
                       placeholder="Pool (A/B/Icon)"

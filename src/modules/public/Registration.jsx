@@ -27,7 +27,7 @@ import { uploadToImgbb } from "../../services/imageUploadService";
 import { validateField } from "../../utils/validators";
 import { showError, showSuccess } from "../../utils/alert";
 import { APP_CONFIG } from "../../config/constants";
-import Boxt20Splash from "../../components/common/Boxt20Splash";
+//import Boxt20Splash from "../../components/common/Boxt20Splash";
 
 const normalizeRoleKey = (s) =>
   String(s || "")

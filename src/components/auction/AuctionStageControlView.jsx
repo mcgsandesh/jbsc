@@ -23,7 +23,7 @@ import { showSuccess, showError } from "../../utils/alert";
 import { StagePlayerPhoto } from "./LiveAuctionStage";
 
 // ============================================================================
-// SECTION 01: CONSTANTS
+// SECTION 01: CONSTANTS & CAREER STATS DISPLAY HELPER
 // ============================================================================
 const PLAYER_BG_STYLES = {
   "studio-dark":
@@ -33,6 +33,48 @@ const PLAYER_BG_STYLES = {
   "clean-slate":
     "bg-gradient-to-b from-slate-200 via-slate-100 to-white border-slate-300"
 };
+
+export function getDisplayCareerStats(player = {}) {
+  const cs =
+    player?.careerStats && typeof player.careerStats === "object"
+      ? player.careerStats
+      : player?.stats && typeof player.stats === "object"
+      ? player.stats
+      : {};
+
+  const matchesVal = cs.matches ?? player?.matches;
+  const runsVal = cs.runs ?? player?.runs;
+  const wicketsVal = cs.wickets ?? player?.wickets;
+  const srVal =
+    cs.strikeRate ??
+    player?.strikeRate ??
+    cs.economy ??
+    cs.economyRate ??
+    player?.economy ??
+    "";
+
+  const hasAny =
+    (matchesVal !== undefined && matchesVal !== null && matchesVal !== "") ||
+    (runsVal !== undefined && runsVal !== null && runsVal !== "") ||
+    (wicketsVal !== undefined && wicketsVal !== null && wicketsVal !== "") ||
+    String(srVal || "").trim() !== "";
+
+  return {
+    matches:
+      hasAny && matchesVal !== undefined && matchesVal !== null && matchesVal !== ""
+        ? matchesVal
+        : "-",
+    runs:
+      hasAny && runsVal !== undefined && runsVal !== null && runsVal !== ""
+        ? runsVal
+        : "-",
+    wickets:
+      hasAny && wicketsVal !== undefined && wicketsVal !== null && wicketsVal !== ""
+        ? wicketsVal
+        : "-",
+    srOrEco: String(srVal || "").trim() || "-"
+  };
+}
 
 // ============================================================================
 // SECTION 02: AUCTIONEER CONTROL VIEW COMPONENT
@@ -162,6 +204,11 @@ export default function AuctionStageControlView({
     PLAYER_BG_STYLES[activePlayer?.photoBgTheme || "studio-dark"] ||
     PLAYER_BG_STYLES["studio-dark"];
 
+  const activeStats = useMemo(
+    () => getDisplayCareerStats(activePlayer || {}),
+    [activePlayer]
+  );
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {/* ====================================================================
@@ -212,25 +259,25 @@ export default function AuctionStageControlView({
                   <div className="bg-slate-900 rounded-xl p-2 border border-slate-800">
                     <div className="text-[10px] text-slate-400">सामने</div>
                     <div className="text-sm font-black text-white">
-                      {activePlayer.matches ?? "-"}
+                      {activeStats.matches}
                     </div>
                   </div>
                   <div className="bg-slate-900 rounded-xl p-2 border border-slate-800">
                     <div className="text-[10px] text-slate-400">धावा</div>
                     <div className="text-sm font-black text-amber-400">
-                      {activePlayer.runs ?? "-"}
+                      {activeStats.runs}
                     </div>
                   </div>
                   <div className="bg-slate-900 rounded-xl p-2 border border-slate-800">
                     <div className="text-[10px] text-slate-400">बळी</div>
                     <div className="text-sm font-black text-emerald-400">
-                      {activePlayer.wickets ?? "-"}
+                      {activeStats.wickets}
                     </div>
                   </div>
                   <div className="bg-slate-900 rounded-xl p-2 border border-slate-800">
                     <div className="text-[10px] text-slate-400">SR / Eco</div>
                     <div className="text-sm font-black text-sky-400">
-                      {activePlayer.strikeRate ?? "-"}
+                      {activeStats.srOrEco}
                     </div>
                   </div>
                 </div>

@@ -2,62 +2,35 @@
 import React, { useState, useEffect, useMemo } from "react";
 import {
   Users,
-  UserPlus,
   Search,
   Plus,
   Trash2,
-  ArrowLeft,
-  CheckCircle2,
-  Shield,
-  Image as ImageIcon
+  ArrowLeft
 } from "lucide-react";
 import {
   getTournaments,
   addTeamToTournament,
   removeTeamFromTournament,
   getPlayers,
-  createPlayer,
-  addPlayerToTeam,
   removePlayerFromTeam,
   setTeamPlayerLineStatus,
   getMatches
 } from "../../services/scoringLocalEngine";
 import {
   getClubTeams,
-  upsertClubMasterTeam,
   hydrateMasterTeamsLocalFirst,
   normalizeClubId
 } from "../../services/teamMasterService";
 import { readClubsCache } from "../../services/clubAccessService";
 import { pushClubBundleToFirebase } from "../../services/scoringCloudSync";
 import { db } from "../../config/firebase";
-import {
-  searchJbscMasterPlayers,
-  lookupJbscPlayerByMobile,
-  upsertJbscMasterPlayer,
-  normalizeMobile10,
-  normalizePlayerIdCode
-} from "../../services/playerMasterService";
-import { uploadToImgbb } from "../../services/imageUploadService";
 import { showSuccess, showError } from "../../utils/alert";
 import TeamDetailSubView, { EntityCircleBadge } from "./TeamDetailSubView";
 import MatchCentreTabsView from "./MatchCentreTabsView";
+import CreateTeamSubView from "./CreateTeamSubView";
+import AddPlayerSubView from "./AddPlayerSubView";
+import CreatePlayerSubView from "./CreatePlayerSubView";
 
-function deriveShortName(fullName = "") {
-  const words = String(fullName || "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (words.length === 0) return "";
-  if (words.length === 1) return words[0].slice(0, 3).toUpperCase();
-  return words
-    .slice(0, 4)
-    .map((w) => w[0])
-    .join("")
-    .toUpperCase();
-}
-
-// Team चा club/clubId हा Tournament च्या clubId शी जुळतो का ते तपासतो
 function isTeamBelongingToTournamentClub(teamObj = {}, tournamentObj = null) {
   const targetClubId = normalizeClubId(
     tournamentObj?.clubId || tournamentObj?.club || "",
@@ -116,34 +89,11 @@ export default function TournamentTeamsView({
 
   const [teamSearch, setTeamSearch] = useState("");
   const [selectedTeamId, setSelectedTeamId] = useState(initialTeamId || "");
-
-  // Create New Team State (कॉमन फील्ड्स; Tournament च्या Club ID वर लॉक/लिंक)
-  const [newTeamName, setNewTeamName] = useState("");
-  const [newShortName, setNewShortName] = useState("");
-  const [shortNameTouched, setShortNameTouched] = useState(false);
-  const [newTeamPlace, setNewTeamPlace] = useState("");
-  const [newTeamLogo, setNewTeamLogo] = useState("");
-  const [newTeamClub, setNewTeamClub] = useState("");
-  const [newTeamSlogan, setNewTeamSlogan] = useState("");
-  const [uploadingLogo, setUploadingLogo] = useState(false);
-  const [savingTeam, setSavingTeam] = useState(false);
-  const [autoAddCreatedTeam, setAutoAddCreatedTeam] = useState(true);
+  const [createPlayerInitialName, setCreatePlayerInitialName] = useState("");
 
   // Squad Search & Sort
   const [squadFilterQuery, setSquadFilterQuery] = useState("");
   const [sortAzEnabled, setSortAzEnabled] = useState(false);
-
-  // Add Player Search
-  const [playerSearch, setPlayerSearch] = useState("");
-  const [masterSearchResults, setMasterSearchResults] = useState([]);
-  const [searchingMaster, setSearchingMaster] = useState(false);
-
-  // Create Player State
-  const [newPlayerCodeInput, setNewPlayerCodeInput] = useState("");
-  const [newPlayerName, setNewPlayerName] = useState("");
-  const [newPlayerMobile, setNewPlayerMobile] = useState("");
-  const [newPlayerRole, setNewPlayerRole] = useState("All-rounder");
-  const [newPlayerLineStatus, setNewPlayerLineStatus] = useState("playing");
   // === SECTION 01: COMPONENT STATE END ===
   // #endregion
 
@@ -155,13 +105,6 @@ export default function TournamentTeamsView({
     const tmList = getClubTeams("", { includeAllClubs: true });
     const plList = getPlayers();
     const mtList = getMatches();
-
-    console.log("[LOG][TournamentTeamsView] reloadAll:", {
-      tournamentsCount: trnList.length,
-      teamsCount: tmList.length,
-      playersCount: plList.length,
-      matchesCount: mtList.length
-    });
 
     setTournaments(trnList);
     setClubs(clubList);
@@ -195,41 +138,11 @@ export default function TournamentTeamsView({
     }
   }, [subView, onScopeChange]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const q = playerSearch.trim();
-    if (!q) {
-      setMasterSearchResults([]);
-      setSearchingMaster(false);
-      return;
-    }
-
-    setSearchingMaster(true);
-    const timer = setTimeout(async () => {
-      try {
-        const res = await searchJbscMasterPlayers(q);
-        if (!cancelled) {
-          setMasterSearchResults(Array.isArray(res) ? res : []);
-        }
-      } catch (err) {
-        console.error("[AddPlayer Master Search Error]", err);
-      } finally {
-        if (!cancelled) setSearchingMaster(false);
-      }
-    }, 250);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [playerSearch]);
-
   const activeTournament = useMemo(
     () => tournaments.find((t) => t.id === activeTournamentId) || null,
     [tournaments, activeTournamentId]
   );
 
-  // Tournament चा निश्चित Club ID (उदा. JBSC-C101)
   const effectiveTournamentClubId = useMemo(
     () =>
       normalizeClubId(
@@ -239,13 +152,6 @@ export default function TournamentTeamsView({
     [activeTournament]
   );
 
-  // नवीन Team तयार करताना Club नेहमी Tournament च्या Club ID वर सेट ठेवतो
-  useEffect(() => {
-    if (effectiveTournamentClubId) {
-      setNewTeamClub(effectiveTournamentClubId);
-    }
-  }, [effectiveTournamentClubId, subView]);
-
   const tournamentTeamIds = useMemo(
     () =>
       Array.isArray(activeTournament?.tournamentTeamIds)
@@ -254,7 +160,6 @@ export default function TournamentTeamsView({
     [activeTournament]
   );
 
-  // स्पर्धेत फक्त त्याच Club च्या Teams राहतील याची खात्री करून यादी तयार करतो
   const tournamentTeams = useMemo(
     () =>
       tournamentTeamIds
@@ -275,7 +180,6 @@ export default function TournamentTeamsView({
     [players]
   );
 
-  // फक्त Tournament च्या Club ID मधीलच आधीचे संघ Add करण्यासाठी उपलब्ध होतील
   const searchableAvailableTeams = useMemo(() => {
     const q = teamSearch.trim().toLowerCase();
     return teams.filter((tm) => {
@@ -304,18 +208,6 @@ export default function TournamentTeamsView({
   );
 
   const squadPlayerIds = useMemo(() => Object.keys(rosterMap), [rosterMap]);
-
-  useEffect(() => {
-    if (currentTeam) {
-      console.log("[LOG][TournamentTeamsView] currentTeam roster state:", {
-        teamId: currentTeam.id,
-        teamName: currentTeam.name,
-        clubId: currentTeam.clubId || currentTeam.club,
-        rosterKeys: Object.keys(currentTeam.squadRoster || {}),
-        squadRoster: currentTeam.squadRoster || {}
-      });
-    }
-  }, [currentTeam, teams]);
 
   const filterAndSortRosterPlayers = (statusFilter) => {
     const q = squadFilterQuery.trim().toLowerCase();
@@ -354,63 +246,6 @@ export default function TournamentTeamsView({
     () => filterAndSortRosterPlayers("bench"),
     [squadPlayerIds, rosterMap, players, squadFilterQuery, sortAzEnabled]
   );
-
-  const availableLocalPlayersToAdd = useMemo(() => {
-    const q = playerSearch.trim().toLowerCase();
-    const normCode = normalizePlayerIdCode(playerSearch).toLowerCase();
-    return players.filter((p) => {
-      if (squadPlayerIds.includes(p.id)) return false;
-      if (!q) return true;
-      const codeLower = String(p.playerCode || "").toLowerCase();
-      const nameLower = String(p.name || "").toLowerCase();
-      const roleLower = String(p.role || "").toLowerCase();
-      return (
-        codeLower.includes(q) ||
-        (normCode && codeLower.includes(normCode)) ||
-        nameLower.includes(q) ||
-        roleLower.includes(q)
-      );
-    });
-  }, [players, squadPlayerIds, playerSearch]);
-
-  const combinedCandidatesToAdd = useMemo(() => {
-    const mapByKey = new Map();
-
-    availableLocalPlayersToAdd.forEach((lp) => {
-      const key =
-        String(lp.playerCode || "").toUpperCase() ||
-        String(lp.name || "").toLowerCase();
-      mapByKey.set(key, {
-        source: "local",
-        localPlayerId: lp.id,
-        playerCode: lp.playerCode || "",
-        name: lp.name,
-        role: lp.role || "All-rounder",
-        mobile: lp.mobile || "",
-        photoUrl: lp.photoUrl || ""
-      });
-    });
-
-    masterSearchResults.forEach((mp) => {
-      const mpName = mp.fullName || mp.name || "";
-      if (!mpName) return;
-      const key =
-        String(mp.playerId || "").toUpperCase() || mpName.toLowerCase();
-      if (!mapByKey.has(key)) {
-        mapByKey.set(key, {
-          source: "master",
-          localPlayerId: null,
-          playerCode: mp.playerId || "",
-          name: mpName,
-          role: mp.role || "All-rounder",
-          mobile: normalizeMobile10(mp.mobile || ""),
-          photoUrl: mp.photoUrl || ""
-        });
-      }
-    });
-
-    return Array.from(mapByKey.values());
-  }, [availableLocalPlayersToAdd, masterSearchResults]);
 
   const currentTeamAllMatches = useMemo(() => {
     if (!currentTeam) return [];
@@ -462,7 +297,6 @@ export default function TournamentTeamsView({
     setSelectedTeamId(teamId);
     setTeamDetailTab(initialTabName);
     setTeamScope("tournament");
-    setPlayerSearch("");
     setSquadFilterQuery("");
     setSubView("team_detail");
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -501,210 +335,6 @@ export default function TournamentTeamsView({
     await syncTournamentTeamsBundle(effectiveTournamentClubId);
     showSuccess("संघ काढला", "संघ स्पर्धेतून काढून टाकला आहे.");
   };
-
-  const handleTeamNameChange = (val) => {
-    setNewTeamName(val);
-    if (!shortNameTouched) {
-      setNewShortName(deriveShortName(val));
-    }
-  };
-
-  const handleLogoUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadingLogo(true);
-    try {
-      const prefix = `LOGO_${newShortName || newTeamName || "TEAM"}`;
-      const url = await uploadToImgbb(file, {
-        maxWidth: 400,
-        quality: 0.78,
-        namePrefix: prefix
-      });
-      setNewTeamLogo(url);
-      showSuccess("लोगो अपलोड", "टीम लोगो कॉम्प्रेस होऊन सेव्ह झाला.");
-    } catch (err) {
-      console.error(err);
-      showError("अपलोड त्रुटी", err.message || "लोगो अपलोड करता आला नाही.");
-    } finally {
-      setUploadingLogo(false);
-    }
-  };
-
-  // नवीन संघ Tournament च्या Club ID नुसारच Master ('master_teams' + कॅश + Local) मध्ये सेव्ह करतो
-  const handleCreateTeamSubmit = async (e) => {
-    e.preventDefault();
-    if (!newTeamName.trim()) {
-      showError("संघाचे नाव आवश्यक", "कृपया Team Name लिहा.");
-      return;
-    }
-
-    const finalShort =
-      newShortName.trim().toUpperCase() || deriveShortName(newTeamName);
-    const resolvedClub = normalizeClubId(
-      effectiveTournamentClubId || newTeamClub.trim(),
-      ""
-    );
-
-    setSavingTeam(true);
-    try {
-      const res = await upsertClubMasterTeam(
-        resolvedClub,
-        {
-          name: newTeamName.trim(),
-          shortName: finalShort,
-          place: newTeamPlace.trim(),
-          logoUrl: newTeamLogo.trim(),
-          club: resolvedClub,
-          clubId: resolvedClub,
-          slogan: newTeamSlogan.trim()
-        },
-        {
-          source: "tournament_create_team",
-          preventDuplicateInClub: true,
-          syncFirestore: true
-        }
-      );
-
-      if (!res?.ok && res?.reason === "DUPLICATE_IN_CLUB") {
-        showError(
-          "डुप्लिकेट संघ नाव",
-          `"${resolvedClub || "क्लब"}" मध्ये "${newTeamName.trim()}" हा संघ आधीच आहे.`
-        );
-        return;
-      }
-
-      const created = res?.team;
-      if (autoAddCreatedTeam && activeTournament && created?.id) {
-        addTeamToTournament(activeTournament.id, created.id);
-        setSelectedTeamId(created.id);
-      }
-
-      setNewTeamName("");
-      setNewShortName("");
-      setShortNameTouched(false);
-      setNewTeamPlace("");
-      setNewTeamLogo("");
-      setNewTeamClub(resolvedClub);
-      setNewTeamSlogan("");
-      setSubView("teams_list");
-      reloadAll();
-      await syncTournamentTeamsBundle(resolvedClub);
-      showSuccess(
-        "नवीन संघ तयार",
-        `"${created?.name || newTeamName.trim()}" (${created?.id || ""}) ${
-          resolvedClub ? `[${resolvedClub}] ` : ""
-        }Master मध्ये सेव्ह झाला.`
-      );
-    } finally {
-      setSavingTeam(false);
-    }
-  };
-
-  const handleAddCandidateToCurrentTeam = (candidate, status = "playing") => {
-    console.log("[LOG][TournamentTeamsView] handleAddCandidateToCurrentTeam:", {
-      currentTeamId: currentTeam?.id,
-      currentTeamName: currentTeam?.name,
-      candidate,
-      status
-    });
-    if (!currentTeam) {
-      console.warn("[LOG][TournamentTeamsView] currentTeam is null!");
-      return;
-    }
-    const ensuredPlayer = candidate.localPlayerId
-      ? players.find((p) => p.id === candidate.localPlayerId)
-      : createPlayer({
-          playerCode: candidate.playerCode || undefined,
-          name: candidate.name,
-          mobile: candidate.mobile || "",
-          role: candidate.role || "All-rounder",
-          photoUrl: candidate.photoUrl || ""
-        });
-
-    console.log("[LOG][TournamentTeamsView] ensuredPlayer:", ensuredPlayer);
-    if (!ensuredPlayer) return;
-    const updatedTm = addPlayerToTeam(currentTeam.id, ensuredPlayer.id, status);
-    console.log("[LOG][TournamentTeamsView] after addPlayerToTeam:", updatedTm);
-    reloadAll();
-    showSuccess(
-      "खेळाडू जोडला",
-      `"${ensuredPlayer.name}" ${currentTeam.name} मध्ये जोडला आहे.`
-    );
-  };
-
-  const handleCreatePlayerSubmit = async (e) => {
-    e.preventDefault();
-    const cleanName = newPlayerName.trim();
-    const cleanMob = normalizeMobile10(newPlayerMobile);
-
-    if (!cleanName) {
-      showError("नाव आवश्यक", "कृपया खेळाडूचे पूर्ण नाव लिहा.");
-      return;
-    }
-
-    if (cleanMob.length !== 10) {
-      showError(
-        "मोबाईल नंबर आवश्यक",
-        "Master Player सोबत मॅप करण्यासाठी वैध १० अंकी मोबाईल नंबर टाका."
-      );
-      return;
-    }
-
-    let masterProfile = null;
-    try {
-      masterProfile = await lookupJbscPlayerByMobile(cleanMob);
-      if (!masterProfile) {
-        await upsertJbscMasterPlayer({
-          mobile: cleanMob,
-          fullName: cleanName,
-          role: newPlayerRole
-        });
-        masterProfile = await lookupJbscPlayerByMobile(cleanMob);
-      }
-    } catch (err) {
-      console.error("[CreatePlayer Master Sync Error]", err);
-      showError(
-        "Master Sync त्रुटी",
-        err.message || "Master Player सोबत सेव्ह करता आले नाही."
-      );
-      return;
-    }
-
-    const resolvedCode =
-      masterProfile?.playerId ||
-      (newPlayerCodeInput.trim()
-        ? normalizePlayerIdCode(newPlayerCodeInput)
-        : "");
-    const resolvedName =
-      masterProfile?.fullName || masterProfile?.name || cleanName;
-    const resolvedRole = masterProfile?.role || newPlayerRole;
-    const resolvedPhoto = masterProfile?.photoUrl || "";
-
-    const createdPlayer = createPlayer({
-      playerCode: resolvedCode || undefined,
-      name: resolvedName,
-      mobile: cleanMob,
-      role: resolvedRole,
-      photoUrl: resolvedPhoto
-    });
-
-    if (currentTeam && createdPlayer) {
-      addPlayerToTeam(currentTeam.id, createdPlayer.id, newPlayerLineStatus);
-    }
-
-    setNewPlayerCodeInput("");
-    setNewPlayerName("");
-    setNewPlayerMobile("");
-    setNewPlayerRole("All-rounder");
-    setNewPlayerLineStatus("playing");
-    setTeamDetailTab("players");
-    setSubView(currentTeam ? "team_detail" : "teams_list");
-    reloadAll();
-    showSuccess(
-      "खेळाडू मॅप झाला",
-      `"${createdPlayer.name}" (${createdPlayer.playerCode}) Master शी जोडला गेला आहे.`
-    );
-  };
   // === SECTION 03: TEAM & SQUAD HANDLERS END ===
   // #endregion
 
@@ -713,426 +343,59 @@ export default function TournamentTeamsView({
   const renderActiveViewBody = () => {
     if (subView === "create_team") {
       return (
-        <div className="space-y-3.5 text-white">
-          <div className="flex items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800">
-            <div className="flex items-center gap-2 min-w-0">
-              <Shield className="w-4 h-4 text-amber-400 shrink-0" />
-              <h2 className="text-sm sm:text-base font-black truncate">
-                नवीन संघ तयार करा
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setSubView("teams_list")}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold shrink-0 cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>मागे</span>
-            </button>
-          </div>
-
-          <form
-            onSubmit={handleCreateTeamSubmit}
-            className="bg-slate-900 rounded-2xl p-4 sm:p-5 border border-slate-800 space-y-3.5"
-          >
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Team Name *
-                </label>
-                <input
-                  type="text"
-                  value={newTeamName}
-                  onChange={(e) => handleTeamNameChange(e.target.value)}
-                  placeholder="उदा. Mumbai Indians / Lohgad Lions"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Short Name (उदा. MI)
-                </label>
-                <input
-                  type="text"
-                  maxLength={6}
-                  value={newShortName}
-                  onChange={(e) => {
-                    setShortNameTouched(true);
-                    setNewShortName(e.target.value.toUpperCase());
-                  }}
-                  placeholder="MI"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs sm:text-sm font-mono font-bold uppercase text-amber-300"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Place (ठिकाण)
-                </label>
-                <input
-                  type="text"
-                  value={newTeamPlace}
-                  onChange={(e) => setNewTeamPlace(e.target.value)}
-                  placeholder="उदा. Mumbai / Pune"
-                  className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Club (Tournament Club ID)
-                </label>
-                {effectiveTournamentClubId ? (
-                  <div className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-400/35 text-xs font-mono font-bold text-amber-300 truncate">
-                    {effectiveTournamentClubId}
-                  </div>
-                ) : (
-                  <>
-                    <input
-                      type="text"
-                      list="tournament-team-clubs"
-                      value={newTeamClub}
-                      onChange={(e) => setNewTeamClub(e.target.value)}
-                      placeholder="Club ID निवडा किंवा टाका"
-                      className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                    />
-                    <datalist id="tournament-team-clubs">
-                      {(clubs || []).map((c) => (
-                        <option key={c.id || c.name} value={c.id || c.name}>
-                          {c.name || c.id}
-                        </option>
-                      ))}
-                    </datalist>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
-                Slogan / Tagline (पर्यायी)
-              </label>
-              <input
-                type="text"
-                value={newTeamSlogan}
-                onChange={(e) => setNewTeamSlogan(e.target.value)}
-                placeholder="उदा. खेळ जिद्दीचा • Play Bold"
-                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white"
-              />
-            </div>
-
-            <div className="bg-slate-950/80 p-3 rounded-2xl border border-slate-800 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                {newTeamLogo ? (
-                  <img
-                    src={newTeamLogo}
-                    alt="Logo preview"
-                    className="w-12 h-12 rounded-full object-contain bg-black border border-slate-700 p-1 shrink-0"
-                  />
-                ) : (
-                  <div className="w-12 h-12 rounded-full bg-slate-900 border border-slate-800 flex items-center justify-center text-amber-300 font-black text-xs shrink-0">
-                    {newShortName || "TM"}
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-200 truncate">
-                    Team Logo (Round Preview)
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    ऑटो कॉम्प्रेस होऊन अपलोड होईल
-                  </div>
-                </div>
-              </div>
-
-              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-xs font-black cursor-pointer shrink-0">
-                <ImageIcon className="w-3.5 h-3.5" />
-                <span>
-                  {uploadingLogo
-                    ? "अपलोड..."
-                    : newTeamLogo
-                    ? "फोटो बदला"
-                    : "लोगो निवडा"}
-                </span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  disabled={uploadingLogo}
-                  onChange={handleLogoUpload}
-                  className="hidden"
-                />
-              </label>
-            </div>
-
-            {activeTournament && (
-              <label className="flex items-center gap-2 text-xs font-bold text-slate-200 bg-slate-950/60 p-2.5 rounded-xl border border-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoAddCreatedTeam}
-                  onChange={(e) => setAutoAddCreatedTeam(e.target.checked)}
-                  className="w-4 h-4 accent-amber-400"
-                />
-                <span className="truncate">
-                  लगेच &ldquo;{activeTournament.name}&rdquo; मध्ये जोडा
-                </span>
-              </label>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setSubView("teams_list")}
-                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-bold text-slate-300 cursor-pointer"
-              >
-                रद्द करा
-              </button>
-              <button
-                type="submit"
-                disabled={uploadingLogo || savingTeam}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs sm:text-sm font-black cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>{savingTeam ? "सेव्ह होत आहे..." : "संघ सेव्ह करा"}</span>
-              </button>
-            </div>
-          </form>
-        </div>
+        <CreateTeamSubView
+          activeTournament={activeTournament}
+          effectiveTournamentClubId={effectiveTournamentClubId}
+          clubs={clubs}
+          onBack={() => setSubView("teams_list")}
+          onTeamCreated={async (created, resolvedClub, addedToTrn) => {
+            if (addedToTrn && created?.id) {
+              setSelectedTeamId(created.id);
+            }
+            setSubView("teams_list");
+            reloadAll();
+            await syncTournamentTeamsBundle(resolvedClub);
+          }}
+        />
       );
     }
 
     if (subView === "add_player") {
       return (
-        <div className="space-y-3.5 text-white min-h-[calc(100vh-140px)] flex flex-col">
-          <div className="flex items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800 shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <Plus className="w-4 h-4 text-amber-400 shrink-0" />
-              <h2 className="text-sm sm:text-base font-black truncate">
-                Add Player • {currentTeam?.name || "Squad"}
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                setSubView(currentTeam ? "team_detail" : "teams_list")
-              }
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold shrink-0 cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>मागे</span>
-            </button>
-          </div>
-
-          <div className="bg-slate-900 rounded-2xl p-4 border border-slate-800 space-y-3 flex-1 flex flex-col min-h-0">
-            <div className="relative shrink-0">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={playerSearch}
-                onChange={(e) => setPlayerSearch(e.target.value)}
-                placeholder="नाव (उदा. Prashant Gaonkar) किंवा ID (153 / JBSC-153)..."
-                className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-700 bg-slate-950 text-xs sm:text-sm text-white"
-              />
-            </div>
-
-            {searchingMaster && (
-              <div className="text-[11px] text-amber-300 shrink-0">
-                Master Players शोधत आहे...
-              </div>
-            )}
-
-            <div className="space-y-2 flex-1 overflow-y-auto pr-0.5">
-              {combinedCandidatesToAdd.length > 0 ? (
-                combinedCandidatesToAdd.map((item, idx) => (
-                  <div
-                    key={`${item.playerCode || item.name}_${idx}`}
-                    className="flex items-center justify-between gap-3 bg-slate-950 px-3 py-2.5 rounded-xl border border-slate-800 text-xs"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <EntityCircleBadge
-                        obj={item}
-                        label={item.name}
-                        sizeClass="w-8 h-8"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-black text-white truncate">
-                          {item.name}
-                          {item.playerCode && (
-                            <span className="ml-2 font-mono text-[10px] text-amber-300 bg-amber-400/10 px-1.5 py-0.5 rounded border border-amber-400/20">
-                              {item.playerCode}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-400">
-                          {item.role} •{" "}
-                          {item.source === "master"
-                            ? "JBSC Master"
-                            : "Local Squad"}
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleAddCandidateToCurrentTeam(item, "playing")
-                      }
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-black shrink-0 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add</span>
-                    </button>
-                  </div>
-                ))
-              ) : (
-                <div className="text-center py-6 space-y-2">
-                  <div className="text-xs text-slate-400">
-                    जोडण्यासारखे खेळाडू सापडले नाहीत.
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewPlayerName(playerSearch.trim());
-                      setSubView("create_player");
-                    }}
-                    className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-black cursor-pointer"
-                  >
-                    <UserPlus className="w-3.5 h-3.5" />
-                    <span>Create Player</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <AddPlayerSubView
+          currentTeam={currentTeam}
+          tournamentTeams={tournamentTeams}
+          players={players}
+          playerMap={playerMap}
+          onBack={() =>
+            setSubView(currentTeam ? "team_detail" : "teams_list")
+          }
+          onOpenCreatePlayer={(prefillName = "") => {
+            setCreatePlayerInitialName(prefillName);
+            setSubView("create_player");
+          }}
+          onPlayerAdded={() => {
+            reloadAll();
+          }}
+        />
       );
     }
 
     if (subView === "create_player") {
       return (
-        <div className="space-y-3.5 text-white">
-          <div className="flex items-center justify-between gap-2 bg-slate-900 px-3.5 py-2.5 rounded-2xl border border-slate-800">
-            <div className="flex items-center gap-2 min-w-0">
-              <UserPlus className="w-4 h-4 text-amber-400 shrink-0" />
-              <h2 className="text-sm sm:text-base font-black truncate">
-                नवीन खेळाडू {currentTeam ? `(${currentTeam.name})` : ""}
-              </h2>
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                setSubView(currentTeam ? "team_detail" : "teams_list")
-              }
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold shrink-0 cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>मागे</span>
-            </button>
-          </div>
-
-          <form
-            onSubmit={handleCreatePlayerSubmit}
-            className="bg-slate-900 rounded-2xl p-4 sm:p-5 border border-slate-800 space-y-3.5"
-          >
-            <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
-                खेळाडूचे पूर्ण नाव *
-              </label>
-              <input
-                type="text"
-                value={newPlayerName}
-                onChange={(e) => setNewPlayerName(e.target.value)}
-                placeholder="उदा. Sameet Borde"
-                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs sm:text-sm text-white"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-xs font-bold text-amber-300 mb-1">
-                  मोबाईल नंबर (१० अंक) *
-                </label>
-                <input
-                  type="tel"
-                  maxLength={12}
-                  value={newPlayerMobile}
-                  onChange={(e) => setNewPlayerMobile(e.target.value)}
-                  placeholder="98XXXXXXXX"
-                  className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-300 mb-1">
-                  Role
-                </label>
-                <select
-                  value={newPlayerRole}
-                  onChange={(e) => setNewPlayerRole(e.target.value)}
-                  className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                >
-                  <option value="All-rounder">All-rounder</option>
-                  <option value="Batsman">Batsman</option>
-                  <option value="Bowler">Bowler</option>
-                  <option value="Wicket-keeper">Wicket-keeper</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-300 mb-1">
-                सुरुवातीची स्थिती
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setNewPlayerLineStatus("playing")}
-                  className={`py-2 px-3 rounded-xl text-xs font-black border cursor-pointer ${
-                    newPlayerLineStatus === "playing"
-                      ? "bg-amber-400 text-slate-950 border-amber-300"
-                      : "bg-slate-950 text-slate-300 border-slate-700"
-                  }`}
-                >
-                  Playing
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNewPlayerLineStatus("bench")}
-                  className={`py-2 px-3 rounded-xl text-xs font-black border cursor-pointer ${
-                    newPlayerLineStatus === "bench"
-                      ? "bg-amber-400 text-slate-950 border-amber-300"
-                      : "bg-slate-950 text-slate-300 border-slate-700"
-                  }`}
-                >
-                  Bench
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() =>
-                  setSubView(currentTeam ? "team_detail" : "teams_list")
-                }
-                className="px-4 py-2 rounded-xl bg-slate-800 text-xs font-bold text-slate-300 cursor-pointer"
-              >
-                रद्द करा
-              </button>
-              <button
-                type="submit"
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-black cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Master मध्ये सेव्ह करा</span>
-              </button>
-            </div>
-          </form>
-        </div>
+        <CreatePlayerSubView
+          currentTeam={currentTeam}
+          initialName={createPlayerInitialName}
+          onBack={() =>
+            setSubView(currentTeam ? "team_detail" : "teams_list")
+          }
+          onPlayerCreated={() => {
+            setCreatePlayerInitialName("");
+            setTeamDetailTab("players");
+            setSubView(currentTeam ? "team_detail" : "teams_list");
+            reloadAll();
+          }}
+        />
       );
     }
 
@@ -1157,11 +420,11 @@ export default function TournamentTeamsView({
           teamScope={teamScope}
           setTeamScope={setTeamScope}
           onBackToTeamsList={() => setSubView("teams_list")}
-          onOpenAddPlayer={() => {
-            setPlayerSearch("");
-            setSubView("add_player");
+          onOpenAddPlayer={() => setSubView("add_player")}
+          onOpenCreatePlayer={() => {
+            setCreatePlayerInitialName("");
+            setSubView("create_player");
           }}
-          onOpenCreatePlayer={() => setSubView("create_player")}
           onToggleLineStatus={(pid, nextSt) => {
             setTeamPlayerLineStatus(currentTeam.id, pid, nextSt);
             reloadAll();
