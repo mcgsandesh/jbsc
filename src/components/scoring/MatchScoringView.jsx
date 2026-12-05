@@ -1,6 +1,6 @@
 // src/components/scoring/MatchScoringView.jsx
 import React, { useState, useEffect, useMemo } from "react";
-import { ArrowLeft, Award, CheckCircle2 } from "lucide-react";
+import { ArrowLeft, CheckCircle2 } from "lucide-react";
 import {
   MATCH_FORMATS,
   calculateSingleBallImpact,
@@ -23,6 +23,7 @@ import {
   TOURNAMENTS_COLLECTION,
   TOURNAMENT_MATCHES_COLLECTION
 } from "../../services/scoringLocalEngine";
+import { createBonusAdjustmentRecord } from "../../utils/bonusRunsHelper";
 import { showSuccess, showError } from "../../utils/alert";
 import PlayerPickerList from "./PlayerPickerList";
 import ScoringKeypad from "./ScoringKeypad";
@@ -109,11 +110,12 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const [confirmPrompt, setConfirmPrompt] = useState(null);
   const [scorerWinnerPick, setScorerWinnerPick] = useState(false);
 
-  // --- SUB-SECTION: OVER, MAGIC BALL & MOTM POPUP STATE ---
+  // --- SUB-SECTION: OVER, MAGIC BALL, BONUS UNDO & MOTM POPUP STATE ---
   const [mustSelectNextBowler, setMustSelectNextBowler] = useState(false);
   const [lastOverBowlerId, setLastOverBowlerId] = useState("");
   const [magicBallActive, setMagicBallActive] = useState(false);
   const [pendingMagicWicketType, setPendingMagicWicketType] = useState("");
+  const [actionStack, setActionStack] = useState([]); // ["ball" | "bonus"]
   const [selectedMotmPlayerId, setSelectedMotmPlayerId] = useState("");
   const [motmPopupOpen, setMotmPopupOpen] = useState(false);
   const [savingMotm, setSavingMotm] = useState(false);
@@ -161,19 +163,10 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   // === SECTION: LOAD DATA END ===
 
   // === SECTION 02: LIVE SOCKET, CHECKPOINT & TOURNAMENT SCORE SYNC HELPER START ===
-  // 'tournamentMatches/{trnId}/matches/{matchId}' मध्ये 1st Innings End व Match End स्कोर थेट सेव्ह करतो
   const writeMatchMilestoneToSubCollection = async (matchObj, milestone = "") => {
     const trnId = String(matchObj?.tournamentId || "").trim();
     const mId = String(matchObj?.id || "").trim();
-    if (!db || !trnId || !mId) {
-      console.warn("[MILESTONE_SUB_SKIPPED]", {
-        hasDb: Boolean(db),
-        tournamentId: trnId,
-        matchId: mId,
-        milestone
-      });
-      return;
-    }
+    if (!db || !trnId || !mId) return;
 
     try {
       const { doc, setDoc, arrayUnion, serverTimestamp } = await import(
@@ -209,11 +202,6 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       };
 
       await setDoc(subDocRef, payload, { merge: true });
-      console.log("[MILESTONE_SUB_WRITE_OK]", {
-        path: `${TOURNAMENT_MATCHES_COLLECTION}/${trnId}/matches/${mId}`,
-        milestone,
-        firstInnScore: inn0 ? `${inn0.runs}-${inn0.wickets}` : null
-      });
 
       await setDoc(
         doc(db, TOURNAMENTS_COLLECTION, trnId),
@@ -228,12 +216,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
         { merge: true }
       );
     } catch (err) {
-      console.error("[MILESTONE_SUB_WRITE_ERR]", {
-        path: `${TOURNAMENT_MATCHES_COLLECTION}/${trnId}/matches/${mId}`,
-        milestone,
-        code: err?.code || "unknown",
-        message: err?.message || String(err)
-      });
+      console.error("[MILESTONE_SUB_WRITE_ERR]", err);
     }
   };
 
@@ -246,18 +229,10 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     if (!nextMatchObj?.id) return;
     const targetFirebaseMatch = snapshotForFirebase || nextMatchObj;
 
-    console.log("[SCORING_LIVE_SYNC]", {
-      matchId: nextMatchObj.id,
-      tournamentId: nextMatchObj.tournamentId || "",
-      reason,
-      milestone: milestone || null
-    });
-
     try {
       saveMatchCheckpoint(nextMatchObj, reason);
       liveSocket.publishFromLocalMatch(nextMatchObj, teamMap, playerMap);
 
-      // किमान 1 इनिंग पूर्ण झाल्यावर किंवा सामना संपल्यावरच Firebase मध्ये सेव्ह
       const shouldSyncFirebase =
         milestone === "first_innings_end" ||
         milestone === "match_end" ||
@@ -320,6 +295,10 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     let overStart = 0;
     const list = [];
 
+    const bonusList = Array.isArray(currentInn.bonusAdjustments)
+      ? currentInn.bonusAdjustments
+      : [];
+
     (currentInn.balls || []).forEach((bl, idx) => {
       const imp = calculateSingleBallImpact(bl, match);
       runs += imp.totalRuns;
@@ -368,6 +347,19 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
       }
     });
 
+    bonusList.forEach((adj, idx) => {
+      const delta = Number(adj?.deltaRuns || 0);
+      list.push({
+        type: "bonus_adjustment",
+        id: adj?.id || `bonus_${idx}`,
+        deltaRuns: delta,
+        reason: adj?.reason || "",
+        overLabel: adj?.overLabel || "",
+        scoreAfter: `${runs}-${wickets}`,
+        oversAfter: formatOversFromBalls(legal, bpoVal)
+      });
+    });
+
     return list;
   }, [currentInn, match, playerMap]);
 
@@ -401,6 +393,104 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const isMatchFinished = match.status === "completed";
   const winnerTeam = match.winnerTeamId ? teamMap[match.winnerTeamId] : null;
   const bpo = Math.max(1, Number(match.ballsPerOver || 6));
+
+  // === SECTION: BONUS APPLY & UNDO HANDLERS START ===
+  const handleApplyBonusWithReason = (delta, reason = "") => {
+    if (isMatchFinished || !currentInn) return;
+    const numericDelta = Number(delta || 0);
+    if (!numericDelta) return;
+
+    const overLabel = formatOversFromBalls(currentInn.legalBalls || 0, bpo);
+    const adjRecord = createBonusAdjustmentRecord({
+      deltaRuns: numericDelta,
+      reason,
+      overLabel,
+      teamName: battingTeam?.name || ""
+    });
+
+    const baseUpdated = applyBonusRuns(match.id, numericDelta);
+    const targetMatch = baseUpdated || match;
+
+    const updatedInnings = (targetMatch.innings || []).map((inn, i) => {
+      if (i !== activeInnIdx) return inn;
+      const prevList = Array.isArray(inn.bonusAdjustments)
+        ? inn.bonusAdjustments
+        : [];
+      return {
+        ...inn,
+        bonusAdjustments: [...prevList, adjRecord]
+      };
+    });
+
+    const enrichedMatch = saveMatchFixture({
+      ...targetMatch,
+      innings: updatedInnings,
+      bonusAdjustments: updatedInnings[activeInnIdx]?.bonusAdjustments || []
+    });
+
+    setActionStack((prev) => [...prev, "bonus"]);
+    reloadData();
+    if (enrichedMatch) {
+      syncLiveAndCheckpoint(enrichedMatch, "bonus_runs");
+    }
+    checkEndAfterUpdate(enrichedMatch);
+  };
+
+  const handleUndoAction = () => {
+    if (activeInnIdx >= 1 && !(currentInn.balls || []).length) {
+      showError("Undo बंद", "Innings End झाल्यावर Undo होणार नाही.");
+      return;
+    }
+
+    const lastKind = actionStack[actionStack.length - 1];
+    const existingBonusList = Array.isArray(currentInn?.bonusAdjustments)
+      ? currentInn.bonusAdjustments
+      : [];
+
+    if (
+      lastKind === "bonus" ||
+      (lastKind !== "ball" &&
+        existingBonusList.length > 0 &&
+        !(currentInn.balls || []).length)
+    ) {
+      if (existingBonusList.length === 0) return;
+      const poppedAdj = existingBonusList[existingBonusList.length - 1];
+      const remainingBonusList = existingBonusList.slice(0, -1);
+      const revertDelta = -Number(poppedAdj?.deltaRuns || 0);
+
+      const revertedBase = applyBonusRuns(match.id, revertDelta) || match;
+      const updatedInnings = (revertedBase.innings || []).map((inn, i) => {
+        if (i !== activeInnIdx) return inn;
+        return {
+          ...inn,
+          bonusAdjustments: remainingBonusList
+        };
+      });
+
+      const undoneBonusMatch = saveMatchFixture({
+        ...revertedBase,
+        innings: updatedInnings,
+        bonusAdjustments: remainingBonusList
+      });
+
+      setActionStack((prev) => prev.slice(0, -1));
+      reloadData();
+      if (undoneBonusMatch) {
+        syncLiveAndCheckpoint(undoneBonusMatch, "undo_bonus");
+      }
+      return;
+    }
+
+    const undoneBallMatch = undoLastMatchBall(match.id);
+    setActionStack((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
+    setMustSelectNextBowler(false);
+    setLastOverBowlerId("");
+    reloadData();
+    if (undoneBallMatch) {
+      syncLiveAndCheckpoint(undoneBallMatch, "undo_ball");
+    }
+  };
+  // === SECTION: BONUS APPLY & UNDO HANDLERS END ===
 
   // === SECTION: MATCH END & USER MOTM SELECTION HANDLERS START ===
   const checkEndAfterUpdate = (updatedMatch) => {
@@ -632,6 +722,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     });
 
     if (updated) {
+      setActionStack((prev) => [...prev, "ball"]);
       syncLiveAndCheckpoint(updated, "ball_recorded");
     }
 
@@ -694,6 +785,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
     });
 
     if (updated) {
+      setActionStack((prev) => [...prev, "ball"]);
       syncLiveAndCheckpoint(updated, "wicket_recorded");
     }
 
@@ -901,7 +993,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
   const strikerObj = playerMap[currentInn.strikerId];
   const nonStrikerObj = playerMap[currentInn.nonStrikerId];
   const bowlerObj = playerMap[currentInn.bowlerId];
-  const onlyBalls = ballsFeedItems.filter((x) => x.type === "ball");
+  const recentStripItems = ballsFeedItems
+    .filter((x) => x.type === "ball" || x.type === "bonus_adjustment")
+    .slice(-12);
 
   const sStat = currentInn.playerStats?.[currentInn.strikerId] || {
     runs: 0,
@@ -1226,7 +1320,29 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
           </div>
 
           <div className="flex items-center gap-1.5 overflow-x-auto bg-slate-900 px-3 py-2 rounded-2xl border border-slate-800">
-            {onlyBalls.slice(-12).map((bl) => {
+            {recentStripItems.map((item) => {
+              if (item.type === "bonus_adjustment") {
+                const isNeg = Number(item.deltaRuns || 0) < 0;
+                const bLabel =
+                  Number(item.deltaRuns || 0) > 0
+                    ? `+${item.deltaRuns}`
+                    : `${item.deltaRuns}`;
+                return (
+                  <span
+                    key={item.id}
+                    title={item.reason || "Bonus / Penalty"}
+                    className={`min-w-7 h-7 px-2 rounded-full flex items-center justify-center text-[10px] font-black shrink-0 border ${
+                      isNeg
+                        ? "bg-rose-600 text-white border-rose-400"
+                        : "bg-emerald-600 text-white border-emerald-300"
+                    }`}
+                  >
+                    {bLabel}
+                  </span>
+                );
+              }
+
+              const bl = item;
               const tag = bl.isWicket
                 ? bl.isMagicBall
                   ? "2W"
@@ -1273,7 +1389,8 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
             onCommitBall={commitBall}
             onRunClick={(r) => {
               if (!ensureCanScore()) return;
-              if (r % 2 === 1) {
+              // फक्त 1 आणि 3 रनसाठीच Declare vs Run पॉपअप
+              if (r === 1 || r === 3) {
                 setPendingDeclareChoice({
                   runsValue: r,
                   extrasType: "none",
@@ -1286,7 +1403,16 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
             }}
             onExtraClick={(extType, rVal, eVal, label) => {
               if (!ensureCanScore()) return;
-              if (rVal > 0 || eVal > 1) {
+
+              const isTargetNoBall =
+                extType === "nb" && (rVal === 1 || rVal === 3);
+              const isTargetByeOrLb =
+                (extType === "bye" || extType === "lb") &&
+                (eVal === 1 || eVal === 3);
+              const isTargetWide =
+                extType === "wd" && (eVal === 2 || eVal === 4);
+
+              if (isTargetNoBall || isTargetByeOrLb || isTargetWide) {
                 setPendingDeclareChoice({
                   runsValue: rVal,
                   extrasType: extType,
@@ -1297,15 +1423,9 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
               }
               commitBall(rVal, extType, eVal, false, false);
             }}
-            onBonusClick={(delta) => {
-              if (isMatchFinished) return;
-              const updated = applyBonusRuns(match.id, delta);
-              reloadData();
-              if (updated) {
-                syncLiveAndCheckpoint(updated, "bonus_runs");
-              }
-              checkEndAfterUpdate(updated);
-            }}
+            onBonusClick={(delta, reason) =>
+              handleApplyBonusWithReason(delta, reason)
+            }
             onWicketClick={(wt) => handleWicketAction(wt)}
             onEndInningsRequest={() =>
               setConfirmPrompt({
@@ -1328,19 +1448,7 @@ export default function MatchScoringView({ matchId = "", onBackToFixtures }) {
                 );
               }
             }}
-            onUndo={() => {
-              if (activeInnIdx >= 1 && !(currentInn.balls || []).length) {
-                showError("Undo बंद", "Innings End झाल्यावर Undo होणार नाही.");
-                return;
-              }
-              const undoneMatch = undoLastMatchBall(match.id);
-              setMustSelectNextBowler(false);
-              setLastOverBowlerId("");
-              reloadData();
-              if (undoneMatch) {
-                syncLiveAndCheckpoint(undoneMatch, "undo_ball");
-              }
-            }}
+            onUndo={handleUndoAction}
           />
         </div>
       )}

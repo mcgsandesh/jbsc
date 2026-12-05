@@ -42,7 +42,16 @@ export default function ScoringKeypad({
   // null | "more" | "bonus" | "wicket" | "high_runs" | "extras_wd" | "extras_nb" | "extras_bye" | "extras_lb"
   const [sheet, setSheet] = useState(null);
   const [bonusSign, setBonusSign] = useState(1);
+  const [bonusReason, setBonusReason] = useState("");
   // === SECTION: KEYPAD LOCAL SHEET STATE END ===
+
+  const handleSelectBonusValue = (val) => {
+    const signedVal = Number(val) * bonusSign;
+    const cleanReason = String(bonusReason || "").trim();
+    setBonusReason("");
+    setSheet(null);
+    onBonusClick?.(signedVal, cleanReason);
+  };
 
   return (
     <div className="space-y-2">
@@ -285,54 +294,81 @@ export default function ScoringKeypad({
 
       {sheet === "bonus" && (
         <div className="bg-slate-900 p-2.5 rounded-2xl border border-amber-400/40 space-y-2">
-          <div className="flex items-center justify-between text-xs font-black text-amber-300">
-            <span>Bonus / Penalty (फक्त Team Runs)</span>
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs font-black">
+            <span
+              className={
+                bonusSign < 0 ? "text-rose-400" : "text-emerald-400"
+              }
+            >
+              {bonusSign < 0
+                ? "Bonus / Penalty (- Runs • Ball मोजला जाणार नाही)"
+                : "Bonus (+ Runs • Ball मोजला जाणार नाही)"}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => setBonusSign(1)}
-                className={`w-6 h-6 rounded font-black cursor-pointer ${
+                className={`px-2.5 h-6 rounded font-black cursor-pointer ${
                   bonusSign === 1
-                    ? "bg-amber-400 text-slate-950"
+                    ? "bg-emerald-500 text-slate-950"
                     : "bg-slate-800 text-slate-300"
                 }`}
               >
-                +
+                + Plus
               </button>
               <button
                 type="button"
                 onClick={() => setBonusSign(-1)}
-                className={`w-6 h-6 rounded font-black cursor-pointer ${
+                className={`px-2.5 h-6 rounded font-black cursor-pointer ${
                   bonusSign === -1
-                    ? "bg-rose-500 text-white"
+                    ? "bg-rose-600 text-white"
                     : "bg-slate-800 text-slate-300"
                 }`}
               >
-                -
+                - Minus
               </button>
               <button
                 type="button"
                 onClick={() => setSheet(null)}
-                className="cursor-pointer ml-1"
+                className="cursor-pointer ml-0.5 text-slate-400"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
+
+          <div>
+            <input
+              type="text"
+              value={bonusReason}
+              onChange={(e) => setBonusReason(e.target.value)}
+              placeholder={
+                bonusSign < 0
+                  ? "कमी/पेनल्टी का केले? (उदा. Slow over rate / Penalty)"
+                  : "बोनस का दिले? (उदा. Boundary / Rule bonus)"
+              }
+              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+            />
+          </div>
+
           <div className="grid grid-cols-4 gap-1.5">
-            {BONUS_OPTIONS.map((val) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => {
-                  setSheet(null);
-                  onBonusClick(val * bonusSign);
-                }}
-                className="py-1.5 rounded-lg bg-slate-800 hover:bg-amber-400 hover:text-slate-950 text-xs font-black cursor-pointer"
-              >
-                {bonusSign > 0 ? `+${val}` : `-${val}`}
-              </button>
-            ))}
+            {BONUS_OPTIONS.map((val) => {
+              const isNegative = bonusSign < 0;
+              return (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => handleSelectBonusValue(val)}
+                  className={`py-1.5 rounded-lg border text-xs font-black cursor-pointer transition ${
+                    isNegative
+                      ? "bg-rose-950/70 hover:bg-rose-600 text-rose-300 hover:text-white border-rose-500/40"
+                      : "bg-emerald-950/60 hover:bg-emerald-500 text-emerald-300 hover:text-slate-950 border-emerald-500/40"
+                  }`}
+                >
+                  {isNegative ? `-${val}` : `+${val}`}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}

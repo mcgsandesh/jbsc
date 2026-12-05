@@ -68,6 +68,20 @@ export async function buildTournamentFixtureCanvas({
   matches = []
 }) {
   const matchesList = Array.isArray(matches) ? matches : [];
+
+  // =========================================================================
+  // ORDER FOR POSTER: स्क्रीनवर शेवटचा सामना आधी दिसत असला तरी
+  // शेअर इमेजमध्ये Match 1, Match 2... या चढत्या क्रमाने दिसावा म्हणून सॉर्टिंग
+  // =========================================================================
+  const orderedForPoster = [...matchesList].sort((a, b) => {
+    const numA = Number(a?.matchNumber ?? a?.matchNo ?? 0);
+    const numB = Number(b?.matchNumber ?? b?.matchNo ?? 0);
+    if (numA > 0 && numB > 0 && numA !== numB) {
+      return numA - numB; // Match 1 आधी, त्यानंतर Match 2, 3...
+    }
+    return 0;
+  });
+
   const teamMap = Object.fromEntries((teams || []).map((t) => [t.id, t]));
 
   const logoCache = new Map();
@@ -76,7 +90,7 @@ export async function buildTournamentFixtureCanvas({
   (teams || []).forEach((t) => {
     if (t?.logoUrl) urlsToLoad.add(t.logoUrl);
   });
-  matchesList.forEach((m) => {
+  orderedForPoster.forEach((m) => {
     if (m.teamALogoUrl) urlsToLoad.add(m.teamALogoUrl);
     if (m.teamBLogoUrl) urlsToLoad.add(m.teamBLogoUrl);
   });
@@ -94,8 +108,8 @@ export async function buildTournamentFixtureCanvas({
   const sideMargin = 48;
 
   const listBodyHeight =
-    matchesList.length > 0
-      ? matchesList.length * (cardHeight + cardGap) - cardGap
+    orderedForPoster.length > 0
+      ? orderedForPoster.length * (cardHeight + cardGap) - cardGap
       : 110;
 
   const height = headerHeight + listBodyHeight + footerHeight + 36;
@@ -202,7 +216,7 @@ export async function buildTournamentFixtureCanvas({
     tournament?.date ||
     tournament?.tournamentDate ||
     "";
-  const metaParts = [`Total Matches: ${matchesList.length}`];
+  const metaParts = [`Total Matches: ${orderedForPoster.length}`];
   if (tournamentDate) metaParts.push(`Date: ${tournamentDate}`);
   if (tournament?.format) metaParts.push(String(tournament.format).toUpperCase());
   if (tournament?.venue) metaParts.push(tournament.venue);
@@ -211,10 +225,10 @@ export async function buildTournamentFixtureCanvas({
   ctx.font = "700 19px sans-serif";
   ctx.fillText(metaParts.join("  •  "), infoX, 124, maxInfoW);
 
-  // 3. SCREEN MATCHES LIST (जेवढे matches स्क्रीनवर आहेत तेवढेच)
+  // 3. SCREEN MATCHES LIST (Match 1 पासून क्रमवार कार्ड्स)
   let y = headerHeight;
 
-  if (matchesList.length === 0) {
+  if (orderedForPoster.length === 0) {
     drawRoundedRect(ctx, sideMargin, y, width - sideMargin * 2, 100, 20);
     ctx.fillStyle = "#111827";
     ctx.fill();
@@ -224,8 +238,9 @@ export async function buildTournamentFixtureCanvas({
     ctx.textBaseline = "middle";
     ctx.fillText("कोणतेही सामने उपलब्ध नाहीत.", width / 2, y + 50);
   } else {
-    for (let i = 0; i < matchesList.length; i++) {
-      const m = matchesList[i];
+    // क्रम लावलेला orderedForPoster वापरून Match 1 पहिल्यांदा काढला जातो
+    for (let i = 0; i < orderedForPoster.length; i++) {
+      const m = orderedForPoster[i];
       const matchNo = Number(m.matchNumber ?? m.matchNo ?? i + 1);
 
       const rawTeamA = teamMap[m.teamAId] || null;

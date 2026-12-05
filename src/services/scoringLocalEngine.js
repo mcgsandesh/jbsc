@@ -800,7 +800,7 @@ export function saveMatchFixture(input = {}) {
     1,
     Number(input.overs || (format === MATCH_FORMATS.TEST ? 90 : 6))
   );
-  const playersPerSide = Math.max(2, Number(input.playersPerSide || 11));
+  const playersPerSide = Math.max(2, Number(input.playersPerSide || 8));
 
   const teamAId = input.teamAId || "";
   const teamBId = input.teamBId || "";
@@ -1507,7 +1507,7 @@ export function computeGroupPointsTable(tournament, matches, teams) {
         teamRuns[inn.battingTeamId] =
           (teamRuns[inn.battingTeamId] || 0) + Number(inn.runs || 0);
         const effectiveBalls =
-          Number(inn.wickets || 0) >= Number(m.playersPerSide || 11) - 1
+          Number(inn.wickets || 0) >= Number(m.playersPerSide || 8) - 1
             ? maxLegalBalls
             : Number(inn.legalBalls || 0);
         teamBalls[inn.battingTeamId] =
